@@ -19,19 +19,32 @@ permissions:
 
 jobs:
   build:
-    name: build (musl-amd64)
-    runs-on: ubuntu-latest
+    name: build (musl-${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
+      - name: Set up QEMU
+        if: matrix.arch == 'arm64' && matrix.runner == 'ubuntu-latest'
+        uses: docker/setup-qemu-action@v3
+
       # musl, statically linked (Alpine's gcc produces musl binaries and the
       # Makefile's default -static applies).
       - name: Build (musl static, Alpine container)
         run: |
-          docker run --rm -v "$PWD":/src -w /src \
+          docker run --rm --platform ${{ matrix.platform }} -v "$PWD":/src -w /src \
             alpine:3.20 \
             sh -c 'apk add --no-cache build-base linux-headers perl && make'
 
@@ -47,19 +60,20 @@ jobs:
 
       - name: Package
         run: |
-          set -euo pipefail
-          staged="$(mktemp -d)"
-          cp build/cwg "$staged/cwg"
-          cp LICENSE "$staged/LICENSE"
-          mkdir -p dist
-          tar -C "$staged" -czf "dist/cwg-linux-amd64.tar.gz" cwg LICENSE
-          rm -rf "$staged"
-          ls -l dist/
+           set -euo pipefail
+           arch="$(uname -m)"
+           staged="$(mktemp -d)"
+           cp build/cwg "$staged/cwg"
+           cp LICENSE "$staged/LICENSE"
+           mkdir -p dist
+           tar -C "$staged" -czf "dist/cwg-linux-$arch.tar.gz" cwg LICENSE
+           rm -rf "$staged"
+           ls -l dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist-musl-amd64
+          name: dist-musl-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
 
