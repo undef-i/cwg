@@ -139,6 +139,7 @@ struct Dev
   } gro[GRO_BATCH_SIZE];
   int16_t gro_head;
   int16_t gro_tail;
+  pthread_mutex_t gro_lock;
   uint64_t udp_gen;
   uint64_t udp_seen;
   uint8_t sk[KEY_LEN];

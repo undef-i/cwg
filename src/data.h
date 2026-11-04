@@ -4,7 +4,8 @@
 #include "work.h"
 
 void data_tun (Dev *d, const uint8_t *buf, size_t len);
-void data_udp (Dev *d, const Ep *src, uint8_t *buf, size_t len);
+void data_tun_split (Dev *d, uint8_t *in, size_t len, uint8_t *scratch);
+void data_udp_batch (Dev *d, UdpPacket *pkts, unsigned n);
 int data_hs_start (Dev *d);
 void data_hs_drain (Dev *d);
 void data_hs_free (Dev *d);

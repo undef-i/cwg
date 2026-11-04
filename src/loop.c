@@ -38,7 +38,6 @@ enum
   FD_UDP,
   FD_LOOP_EVENT,
   FD_INOTIFY,
-  FD_WORK,
   FD_LINK,
   FD_TIMER,
 };
@@ -137,13 +136,6 @@ dev_all_del (Dev **head, int ep)
     dev_del (head, *head, ep);
 }
 
-static bool
-tun_packet (void *arg, const uint8_t *buf, size_t len)
-{
-  data_tun (arg, buf, len);
-  return true;
-}
-
 int
 loop_run (Dev *head, int ctl)
 {
@@ -204,10 +196,6 @@ loop_run (Dev *head, int ctl)
   for (Dev *d = head; d; d = d->next)
     if (!socket_alive (d))
       goto fail;
-  ev.events = EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLET;
-  ev.data.fd = work_fd ();
-  if (epoll_ctl (ep, EPOLL_CTL_ADD, work_fd (), &ev) < 0)
-    goto fail;
   for (Dev *d = head; d; d = d->next)
     {
       ev.events = EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLET;
@@ -336,11 +324,6 @@ loop_run (Dev *head, int ctl)
                 ;
               continue;
             }
-          if (arr[i].data.fd == work_fd ())
-            {
-              work_hnd ();
-              continue;
-            }
           Dev *d = dev_fd (head, arr[i].data.fd, &kind);
           if (!d)
             continue;
@@ -359,9 +342,7 @@ loop_run (Dev *head, int ctl)
                   int nr = udp_recv_batch (arr[i].data.fd, pkt, UDP_BATCH_MAX);
                   if (nr > 0)
                     {
-                      for (int k = 0; k < nr; k++)
-                        if (pkt[k].len)
-                          data_udp (d, &pkt[k].ep, pkt[k].buf, pkt[k].len);
+                      data_udp_batch (d, pkt, (unsigned)nr);
                       continue;
                     }
                   if (!nr)
@@ -394,8 +375,7 @@ loop_run (Dev *head, int ctl)
               if (nr > 0)
                 {
                   if (d->tun_vnet)
-                    (void)tun_gso_split (buf, (size_t)nr, gso, PKT_MAX,
-                                          tun_packet, d);
+                    data_tun_split (d, buf, (size_t)nr, gso);
                   else
                     data_tun (d, buf, (size_t)nr);
                   continue;
@@ -422,7 +402,6 @@ loop_run (Dev *head, int ctl)
               data_tick (d, now);
               dev_reap (d);
               pthread_rwlock_unlock (&d->lock);
-              data_gro_flush (d);
             }
           d = next;
         }

@@ -83,7 +83,7 @@ dev_peer_reset (Dev *d, Peer *p)
 Dev *
 dev_new (const char *name)
 {
-  bool lock_ok = false, data_ok = false, hs_lock_ok = false;
+  bool lock_ok = false, data_ok = false, gro_ok = false, hs_lock_ok = false;
   bool hs_ready_ok = false, hs_idle_ok = false, uapi_ok = false;
   bool uapi_idle_ok = false;
   Dev *d = calloc (1, sizeof (*d));
@@ -114,6 +114,9 @@ dev_new (const char *name)
   if (pthread_mutex_init (&d->data_lock, NULL))
     goto fail;
   data_ok = true;
+  if (pthread_mutex_init (&d->gro_lock, NULL))
+    goto fail;
+  gro_ok = true;
   if (pthread_mutex_init (&d->hs_lock, NULL))
     goto fail;
   hs_lock_ok = true;
@@ -146,6 +149,8 @@ fail:
     pthread_cond_destroy (&d->hs_ready);
   if (hs_lock_ok)
     pthread_mutex_destroy (&d->hs_lock);
+  if (gro_ok)
+    pthread_mutex_destroy (&d->gro_lock);
   if (data_ok)
     pthread_mutex_destroy (&d->data_lock);
   if (lock_ok)
@@ -215,6 +220,7 @@ dev_free (Dev *d)
   udp_close (d->udp_old4, d->udp_old6);
   close (d->loop_event);
   awg_free (&d->awg);
+  pthread_mutex_destroy (&d->gro_lock);
   pthread_mutex_destroy (&d->data_lock);
   pthread_rwlock_destroy (&d->lock);
   sodium_memzero (d, sizeof (*d));

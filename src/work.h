@@ -39,11 +39,13 @@ struct WorkJob
 };
 
 int work_start (void (*run) (WorkJob *), void (*commit) (WorkJob *, unsigned));
-int work_fd (void);
 int work_hnd (void);
 WorkJob *work_reserve (unsigned type);
+unsigned work_reserve_run (unsigned type, WorkJob **out, unsigned want);
 void work_release (WorkJob *job, unsigned type);
+void work_release_run (WorkJob **jobs, unsigned n, unsigned type);
 void work_submit (WorkJob *job);
+void work_submit_run (WorkJob **jobs, unsigned n);
 void work_drain (void);
 void work_stop (void);
 unsigned work_count (void);

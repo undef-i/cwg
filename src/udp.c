@@ -126,12 +126,34 @@ ep_fmt (const Ep *ep, char *buf, size_t cap)
   return -1;
 }
 
+enum
+{
+  UDP_BUF = UDP_BATCH_MAX * 2048 * 32,
+};
+
+static void
+udp_buffers (int fd)
+{
+  int size = UDP_BUF;
+  if (setsockopt (fd, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof (size)) < 0)
+    setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (size));
+  if (setsockopt (fd, SOL_SOCKET, SO_SNDBUFFORCE, &size, sizeof (size)) < 0)
+    setsockopt (fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof (size));
+}
+
 static int
 udp_bind (int af, uint16_t port)
 {
   int fd = socket (af, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0)
     return -1;
+  udp_buffers (fd);
+#ifdef UDP_GRO
+  {
+    int one = 1;
+    setsockopt (fd, IPPROTO_UDP, UDP_GRO, &one, sizeof (one));
+  }
+#endif
   if (af == AF_INET6)
     {
       int one = 1;
@@ -238,9 +260,13 @@ fail:
   }
 }
 
+static void gro_pend_drop (int fd);
+
 void
 udp_close (int udp4, int udp6)
 {
+  gro_pend_drop (udp4);
+  gro_pend_drop (udp6);
   if (udp4 >= 0)
     close (udp4);
   if (udp6 >= 0)
@@ -525,64 +551,207 @@ udp_recv (int fd, Ep *ep, void *buf, size_t cap)
   return n;
 }
 
+typedef struct GroPend GroPend;
+struct GroPend
+{
+  int fd;
+  Ep ep;
+  size_t total;
+  size_t seg;
+  size_t off;
+  uint8_t buf[UDP_PACKET_MAX];
+};
+
+enum
+{
+  GRO_PEND_MAX = 4,
+  GRO_STAGE = 2,
+};
+
+struct GroPendSlot
+{
+  GroPend pend;
+  uint64_t seq;
+  bool used;
+};
+
+static struct GroPendSlot gro_pend[GRO_PEND_MAX];
+static uint64_t gro_pend_seq;
+
+static void
+gro_pend_drop (int fd)
+{
+  for (unsigned i = 0; i < GRO_PEND_MAX; i++)
+    if (gro_pend[i].used && gro_pend[i].pend.fd == fd)
+      gro_pend[i].used = false;
+}
+
+static int
+gro_pend_push (int fd, const Ep *ep, const uint8_t *buf, size_t total,
+               size_t seg, size_t off)
+{
+  for (unsigned i = 0; i < GRO_PEND_MAX; i++)
+    {
+      GroPend *p;
+      if (gro_pend[i].used)
+        continue;
+      p = &gro_pend[i].pend;
+      p->fd = fd;
+      p->ep = *ep;
+      p->total = total - off;
+      p->seg = seg;
+      p->off = 0;
+      memcpy (p->buf, buf + off, total - off);
+      gro_pend[i].seq = ++gro_pend_seq;
+      gro_pend[i].used = true;
+      return 0;
+    }
+  return -1;
+}
+
+static unsigned
+gro_pend_drain (int fd, UdpPacket *pkt, unsigned cap)
+{
+  unsigned used = 0;
+  while (used < cap)
+    {
+      struct GroPendSlot *best = NULL;
+      GroPend *p;
+      for (unsigned i = 0; i < GRO_PEND_MAX; i++)
+        if (gro_pend[i].used && gro_pend[i].pend.fd == fd
+            && (!best || gro_pend[i].seq < best->seq))
+          best = &gro_pend[i];
+      if (!best)
+        break;
+      p = &best->pend;
+      while (used < cap && p->off < p->total)
+        {
+          size_t n = p->seg;
+          if (n > p->total - p->off)
+            n = p->total - p->off;
+          memcpy (pkt[used].buf, p->buf + p->off, n);
+          pkt[used].len = n;
+          pkt[used].ep = p->ep;
+          p->off += n;
+          used++;
+        }
+      if (p->off < p->total)
+        break;
+      best->used = false;
+    }
+  return used;
+}
+
 int
 udp_recv_batch (int fd, UdpPacket *pkt, unsigned cap)
 {
-  struct mmsghdr msg[UDP_BATCH_MAX];
-  struct iovec iov[UDP_BATCH_MAX];
-  struct sockaddr_storage sa[UDP_BATCH_MAX];
-  uint8_t control[UDP_BATCH_MAX][CMSG_SPACE (sizeof (struct in6_pktinfo))];
-  int n;
+  static uint8_t stage_buf[GRO_STAGE][UDP_PACKET_MAX];
+  static struct sockaddr_storage stage_sa[GRO_STAGE];
+  static uint8_t stage_ctl[GRO_STAGE][CMSG_SPACE (sizeof (struct in6_pktinfo))
+                                     + CMSG_SPACE (sizeof (uint16_t))];
+  unsigned used;
   if (!pkt || !cap || cap > UDP_BATCH_MAX)
     {
       errno = EINVAL;
       return -1;
     }
-  memset (msg, 0, cap * sizeof (*msg));
-  for (unsigned i = 0; i < cap; i++)
+  used = gro_pend_drain (fd, pkt, cap);
+  while (used < cap)
     {
-      iov[i].iov_base = pkt[i].buf;
-      iov[i].iov_len = sizeof (pkt[i].buf);
-      msg[i].msg_hdr.msg_name = &sa[i];
-      msg[i].msg_hdr.msg_namelen = sizeof (sa[i]);
-      msg[i].msg_hdr.msg_iov = &iov[i];
-      msg[i].msg_hdr.msg_iovlen = 1;
-      msg[i].msg_hdr.msg_control = control[i];
-      msg[i].msg_hdr.msg_controllen = sizeof (control[i]);
-    }
-  do
-    n = recvmmsg (fd, msg, cap, MSG_DONTWAIT, NULL);
-  while (n < 0 && errno == EINTR);
-  for (int i = 0; i < n; i++)
-    {
-      memset (&pkt[i].ep, 0, sizeof (pkt[i].ep));
-      memcpy (&pkt[i].ep.sa, &sa[i], msg[i].msg_hdr.msg_namelen);
-      pkt[i].ep.len = msg[i].msg_hdr.msg_namelen;
-      for (struct cmsghdr *cmsg = CMSG_FIRSTHDR (&msg[i].msg_hdr); cmsg;
-           cmsg = CMSG_NXTHDR (&msg[i].msg_hdr, cmsg))
+      struct mmsghdr msg[GRO_STAGE];
+      struct iovec iov[GRO_STAGE];
+      int n;
+      memset (msg, 0, sizeof (msg));
+      for (unsigned i = 0; i < GRO_STAGE; i++)
         {
-          if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO)
-            {
-              const struct in_pktinfo *info = (const void *)CMSG_DATA (cmsg);
-              struct sockaddr_in *src = (void *)&pkt[i].ep.src;
-              src->sin_family = AF_INET;
-              src->sin_addr = info->ipi_addr;
-              pkt[i].ep.src_len = sizeof (*src);
-              pkt[i].ep.ifindex = (uint32_t)info->ipi_ifindex;
-            }
-          else if (cmsg->cmsg_level == IPPROTO_IPV6
-                   && cmsg->cmsg_type == IPV6_PKTINFO)
-            {
-              const struct in6_pktinfo *info = (const void *)CMSG_DATA (cmsg);
-              struct sockaddr_in6 *src = (void *)&pkt[i].ep.src;
-              src->sin6_family = AF_INET6;
-              src->sin6_addr = info->ipi6_addr;
-              src->sin6_scope_id = info->ipi6_ifindex;
-              pkt[i].ep.src_len = sizeof (*src);
-              pkt[i].ep.ifindex = info->ipi6_ifindex;
-            }
+          iov[i].iov_base = stage_buf[i];
+          iov[i].iov_len = sizeof (stage_buf[i]);
+          msg[i].msg_hdr.msg_name = &stage_sa[i];
+          msg[i].msg_hdr.msg_namelen = sizeof (stage_sa[i]);
+          msg[i].msg_hdr.msg_iov = &iov[i];
+          msg[i].msg_hdr.msg_iovlen = 1;
+          msg[i].msg_hdr.msg_control = stage_ctl[i];
+          msg[i].msg_hdr.msg_controllen = sizeof (stage_ctl[i]);
         }
-      pkt[i].len = (msg[i].msg_hdr.msg_flags & MSG_TRUNC) ? 0 : msg[i].msg_len;
+      do
+        n = recvmmsg (fd, msg, GRO_STAGE, MSG_DONTWAIT, NULL);
+      while (n < 0 && errno == EINTR);
+      if (n <= 0)
+        return used ? (int)used : n;
+      for (int i = 0; i < n; i++)
+        {
+          Ep ep;
+          uint16_t gso = 0;
+          size_t len = (msg[i].msg_hdr.msg_flags & MSG_TRUNC)
+                           ? 0
+                           : msg[i].msg_len;
+          memset (&ep, 0, sizeof (ep));
+          memcpy (&ep.sa, &stage_sa[i], msg[i].msg_hdr.msg_namelen);
+          ep.len = msg[i].msg_hdr.msg_namelen;
+          for (struct cmsghdr *cmsg = CMSG_FIRSTHDR (&msg[i].msg_hdr);
+               cmsg; cmsg = CMSG_NXTHDR (&msg[i].msg_hdr, cmsg))
+            {
+              if (cmsg->cmsg_level == IPPROTO_IP
+                  && cmsg->cmsg_type == IP_PKTINFO)
+                {
+                  const struct in_pktinfo *info
+                      = (const void *)CMSG_DATA (cmsg);
+                  struct sockaddr_in *src = (void *)&ep.src;
+                  src->sin_family = AF_INET;
+                  src->sin_addr = info->ipi_addr;
+                  ep.src_len = sizeof (*src);
+                  ep.ifindex = (uint32_t)info->ipi_ifindex;
+                }
+              else if (cmsg->cmsg_level == IPPROTO_IPV6
+                       && cmsg->cmsg_type == IPV6_PKTINFO)
+                {
+                  const struct in6_pktinfo *info
+                      = (const void *)CMSG_DATA (cmsg);
+                  struct sockaddr_in6 *src = (void *)&ep.src;
+                  src->sin6_family = AF_INET6;
+                  src->sin6_addr = info->ipi6_addr;
+                  src->sin6_scope_id = info->ipi6_ifindex;
+                  ep.src_len = sizeof (*src);
+                  ep.ifindex = info->ipi6_ifindex;
+                }
+#ifdef UDP_GRO
+              else if (cmsg->cmsg_level == IPPROTO_UDP
+                       && cmsg->cmsg_type == UDP_GRO)
+                memcpy (&gso, CMSG_DATA (cmsg), sizeof (gso));
+#endif
+            }
+          if (!gso || len <= gso)
+            {
+              if (used < cap)
+                {
+                  memcpy (pkt[used].buf, stage_buf[i], len);
+                  pkt[used].len = len;
+                  pkt[used].ep = ep;
+                  used++;
+                }
+              else
+                gro_pend_push (fd, &ep, stage_buf[i], len, len, 0);
+              continue;
+            }
+          {
+            size_t off = 0;
+            while (off < len && used < cap)
+              {
+                size_t seg = gso;
+                if (seg > len - off)
+                  seg = len - off;
+                memcpy (pkt[used].buf, stage_buf[i] + off, seg);
+                pkt[used].len = seg;
+                pkt[used].ep = ep;
+                used++;
+                off += seg;
+              }
+            if (off < len)
+              gro_pend_push (fd, &ep, stage_buf[i], len, gso, off);
+          }
+        }
+      if (n < GRO_STAGE)
+        break;
     }
-  return n;
+  return (int)used;
 }

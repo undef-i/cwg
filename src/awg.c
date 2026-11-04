@@ -28,7 +28,10 @@ rand_u32 (void)
 static uint32_t
 range_pick (const AwgRange *r)
 {
-  uint64_t span = (uint64_t)r->hi - r->lo + 1U;
+  uint64_t span;
+  if (r->lo == r->hi)
+    return r->lo;
+  span = (uint64_t)r->hi - r->lo + 1U;
   return r->lo + (uint32_t)((uint64_t)rand_u32 () % span);
 }
 

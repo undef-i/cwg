@@ -155,20 +155,38 @@ gro_packet_valid (const uint8_t *pkt, size_t len, bool v6, uint8_t proto,
   return true;
 }
 
+static uint32_t
+csum_mod (uint32_t sum)
+{
+  return sum % 65535U;
+}
+
 static void
-gro_update_checksum (uint8_t *pkt, size_t len, size_t ip_len, bool v6,
-                     uint8_t proto)
+gro_fix_checksum (uint8_t *pkt, size_t ip_len, bool v6, uint8_t proto,
+                  size_t old_tlen, size_t merged_tlen, size_t next_tlen,
+                  uint32_t self_field, uint32_t other_hdr, int32_t hdr_delta)
 {
   size_t addr_at = v6 ? 8U : 12U;
   size_t addr_len = v6 ? 16U : 4U;
   size_t csum_at = ip_len + (proto == IPPROTO_TCP ? 16U : 6U);
-  uint16_t transport_len = (uint16_t)(len - ip_len);
-  uint32_t sum = pseudo_csum (proto, pkt + addr_at, pkt + addr_at + addr_len,
-                              addr_len, transport_len);
-  pkt[csum_at] = pkt[csum_at + 1] = 0;
-  sum = csum (pkt + ip_len, transport_len, sum);
-  pkt[csum_at] = (uint8_t)(~sum >> 8);
-  pkt[csum_at + 1] = (uint8_t)~sum;
+  int64_t x = (int64_t)csum_mod (pseudo_csum (proto, pkt + addr_at,
+                                              pkt + addr_at + addr_len,
+                                              addr_len,
+                                              (uint16_t)merged_tlen))
+              - (int64_t)csum_mod (pseudo_csum (proto, pkt + addr_at,
+                                                 pkt + addr_at + addr_len,
+                                                 addr_len,
+                                                 (uint16_t)old_tlen))
+              - (int64_t)csum_mod (pseudo_csum (proto, pkt + addr_at,
+                                                 pkt + addr_at + addr_len,
+                                                 addr_len,
+                                                 (uint16_t)next_tlen))
+              - (int64_t)csum_mod (self_field) - (int64_t)other_hdr
+              + (int64_t)hdr_delta;
+  uint32_t cls = (uint32_t)(((x % 65535) + 65535) % 65535);
+  uint16_t field = (uint16_t)((65535U - cls) % 65535U);
+  pkt[csum_at] = (uint8_t)(field >> 8);
+  pkt[csum_at + 1] = (uint8_t)field;
 }
 
 static bool
@@ -471,6 +489,8 @@ tun_gro_tcp (uint8_t *first, size_t *first_len, uint16_t *gso_size,
       next_payload, merged;
   bool v6;
   uint8_t proto;
+  uint32_t h_field = 0, n_field = 0, h_hdr = 0, n_hdr = 0;
+  bool prepended = false;
 
   uint8_t first_flags, next_flags, final_flags;
   if (!first || !first_len || !gso_size || !merged_count || !next
@@ -488,12 +508,17 @@ tun_gro_tcp (uint8_t *first, size_t *first_len, uint16_t *gso_size,
                             &next_tcp_len, false)
       || ip_len != next_ip_len)
     return 0;
-  if (!gro_checksum_valid (first, *first_len, ip_len, v6, IPPROTO_TCP))
+  if (!*merged_count
+      && !gro_checksum_valid (first, *first_len, ip_len, v6, IPPROTO_TCP))
     return -1;
   if (!gro_checksum_valid (next, next_len, next_ip_len, v6, IPPROTO_TCP))
     return -2;
   if (tcp_len != next_tcp_len)
     return 0;
+  h_field = ((uint32_t)first[ip_len + 16] << 8) | first[ip_len + 17];
+  n_field = ((uint32_t)next[next_ip_len + 16] << 8) | next[next_ip_len + 17];
+  h_hdr = csum_mod (csum (first + ip_len, tcp_len, 0));
+  n_hdr = csum_mod (csum (next + next_ip_len, next_tcp_len, 0));
   if (memcmp (first + (v6 ? 8 : 12), next + (v6 ? 8 : 12), v6 ? 32 : 8)
        || memcmp (first + ip_len, next + ip_len, 4)
        || memcmp (first + ip_len + 8, next + ip_len + 8, 4)
@@ -534,6 +559,7 @@ tun_gro_tcp (uint8_t *first, size_t *first_len, uint16_t *gso_size,
       memcpy (first, header, ip_len + tcp_len);
       merged = *first_len + next_payload;
       final_flags = first_flags;
+      prepended = true;
       if (next_payload > *gso_size)
         *gso_size = (uint16_t)next_payload;
       goto account;
@@ -559,7 +585,12 @@ account:
       first[11] = (uint8_t)ipcsum;
     }
   first[ip_len + 13] = final_flags;
-  gro_update_checksum (first, merged, ip_len, v6, IPPROTO_TCP);
+  gro_fix_checksum (first, ip_len, v6, IPPROTO_TCP, *first_len - ip_len,
+                    merged - ip_len, next_len - next_ip_len,
+                    prepended ? n_field : h_field,
+                    prepended ? h_hdr : n_hdr,
+                    prepended ? (int32_t)first_flags - (int32_t)next_flags
+                              : (int32_t)next_flags - (int32_t)first_flags);
   *first_len = merged;
   (*merged_count)++;
   return *gso_size;
@@ -572,6 +603,7 @@ tun_gro_udp (uint8_t *first, size_t *first_len, uint16_t *gso_size,
   size_t ip_len, udp_len, next_ip_len, next_udp_len, first_payload,
       next_payload, merged;
   bool v6;
+  uint32_t h_field = 0, n_hdr = 0;
 
   if (!first || !first_len || !gso_size || !merged_count || !next
       || *first_len < 28 || next_len < 28
@@ -590,10 +622,13 @@ tun_gro_udp (uint8_t *first, size_t *first_len, uint16_t *gso_size,
        || memcmp (first + ip_len, next + ip_len, 4)
       || !gro_ip_headers_match (first, next, v6))
     return 0;
-  if (!gro_checksum_valid (first, *first_len, ip_len, v6, IPPROTO_UDP))
+  if (!*merged_count
+      && !gro_checksum_valid (first, *first_len, ip_len, v6, IPPROTO_UDP))
     return -1;
   if (!gro_checksum_valid (next, next_len, next_ip_len, v6, IPPROTO_UDP))
     return -2;
+  h_field = ((uint32_t)first[ip_len + 6] << 8) | first[ip_len + 7];
+  n_hdr = csum_mod (csum (next + next_ip_len, 8, 0));
   first_payload = *first_len - ip_len - 8U;
   next_payload = next_len - ip_len - 8U;
   if (!*gso_size)
@@ -621,7 +656,9 @@ tun_gro_udp (uint8_t *first, size_t *first_len, uint16_t *gso_size,
   uint16_t udp_total_len = (uint16_t)(merged - ip_len);
   first[ip_len + 4] = (uint8_t)(udp_total_len >> 8);
   first[ip_len + 5] = (uint8_t)udp_total_len;
-  gro_update_checksum (first, merged, ip_len, v6, IPPROTO_UDP);
+  gro_fix_checksum (first, ip_len, v6, IPPROTO_UDP, *first_len - ip_len,
+                    merged - ip_len, next_len - next_ip_len, h_field,
+                    n_hdr, (int32_t)(merged - *first_len));
   *first_len = merged;
   (*merged_count)++;
   return *gso_size;
@@ -726,7 +763,9 @@ tun_write_gso (int fd, bool vnet, uint8_t *buf, size_t len,
       v->csum_start = (uint16_t)ip_len;
       size_t addr_len = v6 ? 16U : 4U;
       size_t addr_at = v6 ? 8U : 12U;
-      uint16_t plen = (uint16_t)(len - ip_len);
+      uint16_t plen = (uint16_t)(proto == IPPROTO_UDP
+                                     ? transport_len + gso_size
+                                     : len - ip_len);
       uint16_t pseudo = csum (NULL, 0,
                               pseudo_csum (proto, buf + addr_at,
                                            buf + addr_at + addr_len, addr_len,
