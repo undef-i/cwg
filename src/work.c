@@ -1,3 +1,4 @@
+#include "wire.h"
 #include "work.h"
 #include "device.h"
 
@@ -20,6 +21,24 @@ enum
   SLOT_FREE,
 };
 
+#if defined(__x86_64__) || defined(__i386__)
+#define WORK_PAUSE __builtin_ia32_pause ()
+#elif defined(__aarch64__)
+#define WORK_PAUSE __asm__ volatile ("yield")
+#else
+#define WORK_PAUSE atomic_signal_fence (memory_order_seq_cst)
+#endif
+#define WORK_SPIN 512
+#define WORK_FLOW_NS 100000
+
+static uint64_t
+work_now (void)
+{
+  struct timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 typedef struct Shard Shard;
 
 struct Shard
@@ -33,6 +52,8 @@ struct Shard
   unsigned *readyq;
   unsigned free_head[2], free_n[2];
   unsigned ready_head, ready_n;
+  _Atomic unsigned ready_sig;
+  uint64_t last_pop;
   unsigned done_head, done_tail, done_n;
   unsigned active;
   bool lock_ok, cond_ok;
@@ -47,8 +68,11 @@ static struct
   unsigned nshard;
   int event;
   atomic_uint rr;
+  atomic_uint done_sig;
+  unsigned hnd_seen;
   atomic_bool stopping;
   bool started;
+  bool inline_always;
   pthread_t commit_thread;
   bool commit_ok;
   void (*run) (WorkJob *);
@@ -105,6 +129,7 @@ done_push (Shard *s, unsigned idx)
   s->done_tail = idx;
   g.done_queued[idx] = true;
   s->done_n++;
+  atomic_fetch_add_explicit (&g.done_sig, 1, memory_order_relaxed);
 }
 
 static unsigned
@@ -138,6 +163,21 @@ worker (void *arg)
     {
       unsigned n = 0;
       pthread_mutex_lock (&s->lock);
+      if (!s->ready_n && s->last_pop
+          && work_now () - s->last_pop < WORK_FLOW_NS
+          && !atomic_load_explicit (&g.stopping, memory_order_relaxed))
+        {
+          pthread_mutex_unlock (&s->lock);
+          for (unsigned spin = 0; spin < WORK_SPIN; spin++)
+            {
+              if (atomic_load_explicit (&s->ready_sig, memory_order_relaxed)
+                  || atomic_load_explicit (&g.stopping,
+                                            memory_order_relaxed))
+                break;
+              WORK_PAUSE;
+            }
+          pthread_mutex_lock (&s->lock);
+        }
       while (!s->ready_n
              && !atomic_load_explicit (&g.stopping, memory_order_relaxed))
         pthread_cond_wait (&s->ready, &s->lock);
@@ -151,6 +191,11 @@ worker (void *arg)
           idx[n++] = s->readyq[s->ready_head];
           s->ready_head = (s->ready_head + 1U) % s->n;
           s->ready_n--;
+        }
+      if (n)
+        {
+          atomic_fetch_sub_explicit (&s->ready_sig, n, memory_order_relaxed);
+          s->last_pop = work_now ();
         }
       pthread_mutex_unlock (&s->lock);
 
@@ -191,6 +236,12 @@ shards_free (void)
   g.nshard = 0;
 }
 
+unsigned
+work_shards (void)
+{
+  return g.nshard;
+}
+
 int
 work_start (void (*run) (WorkJob *), void (*commit) (WorkJob *, unsigned))
 {
@@ -205,6 +256,7 @@ work_start (void (*run) (WorkJob *), void (*commit) (WorkJob *, unsigned))
   if (g.event < 0)
     goto fail;
   nw = workers_get ();
+  g.inline_always = nw == 1;
   if (nw > SLOT_N / 2)
     nw = SLOT_N / 2;
   g.shard = calloc (nw, sizeof (*g.shard));
@@ -398,6 +450,7 @@ work_submit (WorkJob *j)
   s->readyq[tail] = idx;
   s->ready_n++;
   s->active++;
+  atomic_fetch_add_explicit (&s->ready_sig, 1, memory_order_relaxed);
   pthread_cond_signal (&s->ready);
   pthread_mutex_unlock (&s->lock);
 }
@@ -431,6 +484,7 @@ work_submit_run (WorkJob **jobs, unsigned n)
       s->ready_n++;
     }
   s->active += n;
+  atomic_fetch_add_explicit (&s->ready_sig, n, memory_order_relaxed);
   pthread_cond_signal (&s->ready);
   pthread_mutex_unlock (&s->lock);
 }
@@ -541,11 +595,101 @@ hnd_run (void)
   return 0;
 }
 
+
+void
+work_commit_run (WorkJob **jobs, unsigned n)
+{
+  Shard *s;
+  if (!n || jobs[0]->type > WORK_IN)
+    return;
+  s = shard_get ((unsigned)(jobs[0] - g.slot));
+  for (unsigned i = 0; i + 1 < n; i++)
+    jobs[i]->next = jobs[i + 1];
+  jobs[n - 1]->next = NULL;
+  pthread_mutex_lock (&chain_lock);
+  if (jobs[0]->owner->work_tail[jobs[0]->type])
+    jobs[0]->owner->work_tail[jobs[0]->type]->next = jobs[0];
+  else
+    jobs[0]->owner->work_head[jobs[0]->type] = jobs[0];
+  jobs[0]->owner->work_tail[jobs[0]->type] = jobs[n - 1];
+  pthread_mutex_unlock (&chain_lock);
+  pthread_mutex_lock (&s->lock);
+  for (unsigned i = 0; i < n; i++)
+    {
+      unsigned idx = (unsigned)(jobs[i] - g.slot);
+      atomic_store_explicit (&jobs[i]->state, SLOT_DONE,
+                             memory_order_release);
+      done_push (s, idx);
+    }
+  s->active += n;
+  pthread_mutex_unlock (&s->lock);
+  uint64_t one = 1;
+  write (g.event, &one, sizeof (one));
+}
+
+void
+work_try_inline (WorkJob **jobs, unsigned n)
+{
+  Shard *s;
+  if (!n || jobs[0]->type > WORK_IN)
+    return;
+  s = shard_get ((unsigned)(jobs[0] - g.slot));
+  pthread_mutex_lock (&s->lock);
+  bool idle = g.inline_always || !s->ready_n;
+  pthread_mutex_unlock (&s->lock);
+  if (!idle)
+    {
+      for (unsigned i = 0; i < n; i++)
+        if (jobs[i]->src)
+          {
+            if (jobs[i]->type == WORK_OUT)
+              memcpy (jobs[i]->buf + sizeof (MsgData), jobs[i]->src,
+                      jobs[i]->len);
+            else
+              memcpy (jobs[i]->buf, jobs[i]->src, jobs[i]->len);
+            jobs[i]->src = NULL;
+          }
+      work_submit_run (jobs, n);
+      return;
+    }
+  for (unsigned i = 0; i + 1 < n; i++)
+    jobs[i]->next = jobs[i + 1];
+  jobs[n - 1]->next = NULL;
+  pthread_mutex_lock (&chain_lock);
+  if (jobs[0]->owner->work_tail[jobs[0]->type])
+    jobs[0]->owner->work_tail[jobs[0]->type]->next = jobs[0];
+  else
+    jobs[0]->owner->work_head[jobs[0]->type] = jobs[0];
+  jobs[0]->owner->work_tail[jobs[0]->type] = jobs[n - 1];
+  pthread_mutex_unlock (&chain_lock);
+  for (unsigned i = 0; i < n; i++)
+    g.run (jobs[i]);
+  pthread_mutex_lock (&s->lock);
+  for (unsigned i = 0; i < n; i++)
+    {
+      unsigned idx = (unsigned)(jobs[i] - g.slot);
+      atomic_store_explicit (&jobs[i]->state, SLOT_DONE,
+                             memory_order_release);
+      done_push (s, idx);
+    }
+  s->active += n;
+  pthread_mutex_unlock (&s->lock);
+  uint64_t one = 1;
+  write (g.event, &one, sizeof (one));
+}
 int
 work_hnd (void)
 {
   int rc;
+  unsigned sig;
   pthread_mutex_lock (&hnd_lock);
+  sig = atomic_load_explicit (&g.done_sig, memory_order_relaxed);
+  if (sig == g.hnd_seen)
+    {
+      pthread_mutex_unlock (&hnd_lock);
+      return 0;
+    }
+  g.hnd_seen = sig;
   rc = hnd_run ();
   pthread_mutex_unlock (&hnd_lock);
   return rc;

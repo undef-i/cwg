@@ -576,9 +576,15 @@ gro_write_locked (Dev *d, const uint8_t *buf, size_t len)
         err ("(%s) tun write: %s", d->name, strerror (errno));
       return;
     }
-  for (size_t i = 0; i < sizeof (d->gro) / sizeof (d->gro[0]); i++)
-    if (!d->gro[i].len)
-      empty = i;
+  for (size_t k = 0; k < sizeof (d->gro) / sizeof (d->gro[0]); k++)
+    {
+      size_t i = (d->gro_hint + k) % (sizeof (d->gro) / sizeof (d->gro[0]));
+      if (!d->gro[i].len)
+        {
+          empty = i;
+          break;
+        }
+    }
   for (int16_t at = d->gro_tail; coalesce && at >= 0;
        at = d->gro[at].prev)
     {
@@ -635,6 +641,7 @@ gro_write_locked (Dev *d, const uint8_t *buf, size_t len)
       return;
     }
   memcpy (d->gro[empty].buf, buf, len);
+  d->gro_hint = empty + 1;
   d->gro[empty].len = len;
   d->gro[empty].gso_size = 0;
   d->gro[empty].merged = 0;
@@ -880,19 +887,46 @@ struct TunBatch
   unsigned defer_cap;
 };
 
+static void seal_job (WorkJob *j, const uint8_t *in);
+
 static void
 tun_batch_flush (TunBatch *b)
 {
-  if (b->n)
+  unsigned n = b->n;
+  if (!n)
+    return;
+  atomic_fetch_add_explicit (&b->peer->work_ref, n, memory_order_relaxed);
+  unsigned i = 0;
+  while (i < n)
     {
-      atomic_fetch_add_explicit (&b->peer->work_ref, b->n,
-                                 memory_order_relaxed);
-      work_submit_run (b->jobs, b->n);
+      unsigned k = i + 1;
+      while (k < n && b->jobs[k]->pre == b->jobs[i]->pre)
+        k++;
+      if (b->jobs[i]->pre)
+        work_commit_run (b->jobs + i, k - i);
+      else
+        work_try_inline (b->jobs + i, k - i);
+      i = k;
     }
-  if (b->cap > b->n)
-    work_release_run (b->jobs + b->n, b->cap - b->n, WORK_OUT);
+  if (b->cap > n)
+    memmove (b->jobs, b->jobs + n, (b->cap - n) * sizeof (b->jobs[0]));
+  b->cap -= n;
+  b->base += n;
+  b->limit -= n;
+  b->n = 0;
+}
+
+static void
+tun_batch_retire (TunBatch *b)
+{
+  tun_batch_flush (b);
+  if (b->cap)
+    work_release_run (b->jobs, b->cap, WORK_OUT);
+  if (b->peer)
+    atomic_fetch_sub_explicit (&b->peer->work_ref, 1, memory_order_relaxed);
   b->peer = NULL;
-  b->cap = b->n = 0;
+  b->blocked = NULL;
+  b->cap = 0;
 }
 
 static bool
@@ -934,6 +968,7 @@ tun_batch_start (TunBatch *b, Peer *p)
   b->peer = p;
   b->cap = got;
   b->n = 0;
+  atomic_fetch_add_explicit (&p->work_ref, 1, memory_order_relaxed);
   return true;
 }
 
@@ -981,13 +1016,13 @@ tun_batch_emit (void *arg, const uint8_t *buf, size_t len)
     return true;
   if (p != b->peer)
     {
-      tun_batch_flush (b);
+      tun_batch_retire (b);
       if (p == b->blocked || !tun_batch_start (b, p))
         return tun_batch_defer (b, buf, len);
     }
   if (b->n >= b->cap || b->n >= b->limit)
     {
-      tun_batch_flush (b);
+      tun_batch_retire (b);
       if (!tun_batch_start (b, p))
         return tun_batch_defer (b, buf, len);
     }
@@ -1010,7 +1045,13 @@ tun_batch_emit (void *arg, const uint8_t *buf, size_t len)
   j->receiver = b->receiver;
   j->data_sent = len != 0;
   j->len = len;
-  if (len)
+  if (len && !awg_content_pad (&b->awg, len, b->mtu))
+    {
+      seal_job (j, buf);
+      sodium_memzero (j->key, sizeof (j->key));
+      j->pre = true;
+    }
+  else if (len)
     memcpy (j->buf + sizeof (MsgData), buf, len);
   b->n++;
   return true;
@@ -1024,9 +1065,26 @@ tun_batch_slow (void *arg, const uint8_t *buf, size_t len)
 }
 
 void
+data_tun_batch_free (Dev *d)
+{
+  TunBatch *b = d->tb;
+  if (!b)
+    return;
+  if (b->cap)
+    work_release_run (b->jobs, b->cap, WORK_OUT);
+  if (b->peer)
+    atomic_fetch_sub_explicit (&b->peer->work_ref, 1, memory_order_relaxed);
+  for (unsigned i = 0; i < b->defer_n; i++)
+    free (b->defer[i].buf);
+  free (b->defer);
+  free (b);
+  d->tb = NULL;
+}
+
+void
 data_tun_split (Dev *d, uint8_t *in, size_t len, uint8_t *scratch)
 {
-  TunBatch b;
+  TunBatch *b;
   if (!d->up)
     return;
   if (!work_count ())
@@ -1034,18 +1092,49 @@ data_tun_split (Dev *d, uint8_t *in, size_t len, uint8_t *scratch)
       (void)tun_gso_split (in, len, scratch, PKT_MAX, tun_batch_slow, d);
       return;
     }
-  memset (&b, 0, sizeof (b));
-  b.dev = d;
-  pthread_rwlock_rdlock (&d->lock);
-  (void)tun_gso_split (in, len, scratch, PKT_MAX, tun_batch_emit, &b);
-  tun_batch_flush (&b);
-  pthread_rwlock_unlock (&d->lock);
-  for (unsigned i = 0; i < b.defer_n; i++)
+  if (!d->tb)
     {
-      data_tun (d, b.defer[i].buf, b.defer[i].len);
-      free (b.defer[i].buf);
+      d->tb = calloc (1, sizeof (*d->tb));
+      if (!d->tb)
+        {
+          (void)tun_gso_split (in, len, scratch, PKT_MAX, tun_batch_slow, d);
+          return;
+        }
+      d->tb->dev = d;
     }
-  free (b.defer);
+  b = d->tb;
+  if (b->blocked && b->blocked != b->peer)
+    b->blocked = NULL;
+  if (b->peer)
+    {
+      bool stale;
+      pthread_mutex_lock (&d->data_lock);
+      stale = b->peer->retired || b->peer->kp.li != b->index
+              || data_now () - b->peer->kp.born
+                     >= awg_hi_ms (&d->awg.reject_after, REJECT_MS);
+      pthread_mutex_unlock (&d->data_lock);
+      if (stale)
+        tun_batch_retire (b);
+    }
+  pthread_rwlock_rdlock (&d->lock);
+  (void)tun_gso_split (in, len, scratch, PKT_MAX, tun_batch_emit, b);
+  pthread_rwlock_unlock (&d->lock);
+}
+
+void
+data_tun_flush (Dev *d)
+{
+  TunBatch *b = d->tb;
+  if (!b)
+    return;
+  tun_batch_flush (b);
+  for (unsigned i = 0; i < b->defer_n; i++)
+    {
+      data_tun (d, b->defer[i].buf, b->defer[i].len);
+      free (b->defer[i].buf);
+    }
+  b->defer_n = 0;
+  work_hnd ();
 }
 
 static void
@@ -1516,19 +1605,19 @@ data_udp_batch (Dev *d, UdpPacket *pkts, unsigned n)
   UdpItem items[UDP_BATCH_MAX];
   WorkJob *jobs[UDP_BATCH_MAX];
   unsigned m = 0, got, i;
+  Awg awg;
+  pthread_rwlock_rdlock (&d->lock);
+  awg = d->awg;
+  memset (awg.i, 0, sizeof (awg.i));
+  pthread_rwlock_unlock (&d->lock);
   for (i = 0; i < n; i++)
     {
       uint8_t *buf = pkts[i].buf;
       size_t len = pkts[i].len;
-      Awg awg;
       unsigned type;
       const MsgData *mm;
       if (!len)
         continue;
-      pthread_rwlock_rdlock (&d->lock);
-      awg = d->awg;
-      memset (awg.i, 0, sizeof (awg.i));
-      pthread_rwlock_unlock (&d->lock);
       if (awg_unwrap (&awg, buf, &len, &type) < 0)
         continue;
       if (type != AWG_DATA)
@@ -1569,6 +1658,7 @@ data_udp_batch (Dev *d, UdpPacket *pkts, unsigned n)
     return;
   if (got < m)
     m = got;
+  uint64_t now = data_now ();
   pthread_rwlock_rdlock (&d->lock);
   pthread_mutex_lock (&d->data_lock);
   for (i = 0; i < m; i++)
@@ -1586,8 +1676,7 @@ data_udp_batch (Dev *d, UdpPacket *pkts, unsigned n)
       job->wire_len = items[i].len;
       e = idx_fnd (d->idx, job->index);
       if (!e || e->type != IDX_KP || !(k = e->ptr) || !k->ok
-          || data_now () - k->born
-                 >= awg_hi_ms (&d->awg.reject_after, REJECT_MS)
+          || now - k->born >= awg_hi_ms (&d->awg.reject_after, REJECT_MS)
           || job->cnt >= REPLAY_LIMIT)
         continue;
       job->receiver = k->li;
@@ -1616,12 +1705,13 @@ data_udp_batch (Dev *d, UdpPacket *pkts, unsigned n)
       owner = items[i].job->owner;
       while (i < m && items[i].ok && items[i].job->owner == owner)
         {
-          memcpy (items[i].job->buf, items[i].buf, items[i].len);
+          items[i].job->src = items[i].buf;
           run[rn++] = items[i].job;
           i++;
         }
-      work_submit_run (run, rn);
+      work_try_inline (run, rn);
     }
+  work_hnd ();
 }
 
 static void
@@ -1697,38 +1787,49 @@ data_hs_free (Dev *d)
   data_hs_rate_prune (d, UINT64_MAX);
 }
 
+static void
+seal_job (WorkJob *j, const uint8_t *in)
+{
+  MsgData m = {
+    .type = 0,
+    .recv = htole32 (j->receiver),
+    .cnt = htole64 (j->cnt),
+  };
+  size_t plain = j->len;
+  size_t pad = plain + awg_content_pad (&j->awg, plain, j->mtu);
+  size_t n;
+  awg_type_set (&j->awg, AWG_DATA, &m);
+  memcpy (j->buf, &m, sizeof (m));
+  if (in == j->buf + sizeof (m))
+    memset (j->buf + sizeof (m) + plain, 0, pad - plain);
+  j->ok = aead_enc (j->buf + sizeof (m), &n, in, pad, NULL, 0, j->cnt,
+                    j->key);
+  j->len = j->ok ? sizeof (m) + n : 0;
+  if (j->ok
+      && awg_wrap (&j->awg, AWG_DATA, j->buf, &j->len, sizeof (j->buf)) < 0)
+    j->ok = false;
+}
+
 void
 data_work (WorkJob *j)
 {
+  if (j->pre)
+    return;
   if (j->type == WORK_IN)
     {
       size_t n;
-      memmove (j->buf, j->buf + sizeof (MsgData), j->len - sizeof (MsgData));
-      j->ok = aead_dec (j->buf, &n, j->buf, j->len - sizeof (MsgData), NULL, 0,
+      const uint8_t *in = j->buf;
+      if (j->src)
+        in = j->src + sizeof (MsgData);
+      else
+        memmove (j->buf, j->buf + sizeof (MsgData),
+                 j->len - sizeof (MsgData));
+      j->ok = aead_dec (j->buf, &n, in, j->len - sizeof (MsgData), NULL, 0,
                         j->cnt, j->key);
       j->len = j->ok ? n : 0;
     }
   else
-    {
-      MsgData m = {
-        .type = 0,
-        .recv = htole32 (j->receiver),
-        .cnt = htole64 (j->cnt),
-      };
-      size_t plain = j->len;
-      size_t pad = plain + awg_content_pad (&j->awg, plain, j->mtu);
-      size_t n;
-      awg_type_set (&j->awg, AWG_DATA, &m);
-      memcpy (j->buf, &m, sizeof (m));
-      memset (j->buf + sizeof (m) + plain, 0, pad - plain);
-      j->ok = aead_enc (j->buf + sizeof (m), &n, j->buf + sizeof (m), pad,
-                        NULL, 0, j->cnt, j->key);
-      j->len = j->ok ? sizeof (m) + n : 0;
-      if (j->ok
-          && awg_wrap (&j->awg, AWG_DATA, j->buf, &j->len,
-                       sizeof (j->buf)) < 0)
-        j->ok = false;
-    }
+    seal_job (j, j->src ? j->src : j->buf + sizeof (MsgData));
   sodium_memzero (j->key, sizeof (j->key));
 }
 
@@ -1861,41 +1962,52 @@ data_commit_in_batch (WorkJob *j, unsigned n)
       return;
     }
   pthread_mutex_lock (&d->data_lock);
-  for (it = j; it && i < n; it = it->next, i++)
-    {
-      Idx *e;
-      Kp *k;
-      pass[i] = false;
-      if (!it->ok)
-        continue;
-      e = idx_fnd (d->idx, it->receiver);
-      if (!e || e->type != IDX_KP || !(k = e->ptr) || !k->ok || k->peer != p
-          || !replay_update (&k->replay, it->cnt))
-        continue;
-      bool promoted = kp_promote (d, p, k);
-      roam (p, &it->ep);
-      atomic_fetch_add_explicit (&p->rx, it->wire_len, memory_order_relaxed);
-      atomic_store_explicit (&p->last_rx, now, memory_order_relaxed);
-      atomic_store_explicit (&p->hs_due, 0, memory_order_relaxed);
-      pka_arm (p, now);
-      p->hs_pending = false;
-      p->hs_start = 0;
-      p->hs_next = 0;
-      p->hs_attempts = 0;
-      p->hs_max_attempts = 0;
-      if (promoted)
-        {
-          hs_time (p);
-          p->rekey_sent = false;
-        }
-      if (p->kp.initiator && !p->rekey_sent
-          && now - p->kp.born >= refresh_receiving_ms (d))
-        {
-          p->rekey_sent = true;
-          init_send (d, p, false);
-        }
-      pass[i] = true;
-    }
+  {
+    const Ep *last_ep = NULL;
+    uint64_t rx = 0;
+    bool promoted = false;
+    for (it = j; it && i < n; it = it->next, i++)
+      {
+        Idx *e;
+        Kp *k;
+        pass[i] = false;
+        if (!it->ok)
+          continue;
+        e = idx_fnd (d->idx, it->receiver);
+        if (!e || e->type != IDX_KP || !(k = e->ptr) || !k->ok || k->peer != p
+            || !replay_update (&k->replay, it->cnt))
+          continue;
+        if (kp_promote (d, p, k))
+          promoted = true;
+        last_ep = &it->ep;
+        rx += it->wire_len;
+        pass[i] = true;
+      }
+    if (last_ep)
+      {
+        roam (p, last_ep);
+        atomic_fetch_add_explicit (&p->rx, rx, memory_order_relaxed);
+        atomic_store_explicit (&p->last_rx, now, memory_order_relaxed);
+        atomic_store_explicit (&p->hs_due, 0, memory_order_relaxed);
+        pka_arm (p, now);
+        p->hs_pending = false;
+        p->hs_start = 0;
+        p->hs_next = 0;
+        p->hs_attempts = 0;
+        p->hs_max_attempts = 0;
+        if (promoted)
+          {
+            hs_time (p);
+            p->rekey_sent = false;
+          }
+        if (p->kp.initiator && !p->rekey_sent
+            && now - p->kp.born >= refresh_receiving_ms (d))
+          {
+            p->rekey_sent = true;
+            init_send (d, p, false);
+          }
+      }
+  }
   pthread_mutex_unlock (&d->data_lock);
   i = 0;
   for (it = j; it && i < n; it = it->next, i++)

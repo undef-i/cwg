@@ -33,12 +33,15 @@ struct WorkJob
   unsigned type;
   bool data_sent;
   bool ok;
+  bool pre;
   atomic_uint state;
   struct WorkJob *next;
+  const uint8_t *src;
   uint8_t buf[2048];
 };
 
 int work_start (void (*run) (WorkJob *), void (*commit) (WorkJob *, unsigned));
+unsigned work_shards (void);
 int work_hnd (void);
 WorkJob *work_reserve (unsigned type);
 unsigned work_reserve_run (unsigned type, WorkJob **out, unsigned want);
@@ -46,6 +49,8 @@ void work_release (WorkJob *job, unsigned type);
 void work_release_run (WorkJob **jobs, unsigned n, unsigned type);
 void work_submit (WorkJob *job);
 void work_submit_run (WorkJob **jobs, unsigned n);
+void work_try_inline (WorkJob **jobs, unsigned n);
+void work_commit_run (WorkJob **jobs, unsigned n);
 void work_drain (void);
 void work_stop (void);
 unsigned work_count (void);

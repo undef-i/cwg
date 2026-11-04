@@ -203,6 +203,7 @@ dev_free (Dev *d)
 {
   uapi_drain (d);
   work_drain ();
+  data_tun_batch_free (d);
   data_hs_free (d);
   dev_peer_clr (d);
   dev_reap (d);

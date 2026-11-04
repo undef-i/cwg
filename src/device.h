@@ -20,6 +20,7 @@ typedef struct Dev Dev;
 typedef struct Kp Kp;
 typedef struct Pkt Pkt;
 typedef struct WorkJob WorkJob;
+typedef struct TunBatch TunBatch;
 typedef struct HsRate HsRate;
 typedef struct UapiConn UapiConn;
 
@@ -139,6 +140,10 @@ struct Dev
   } gro[GRO_BATCH_SIZE];
   int16_t gro_head;
   int16_t gro_tail;
+  size_t gro_hint;
+  TunBatch *tb;
+  atomic_int io_active;
+  atomic_bool io_dead;
   pthread_mutex_t gro_lock;
   uint64_t udp_gen;
   uint64_t udp_seen;

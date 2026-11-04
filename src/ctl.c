@@ -1,4 +1,5 @@
 #include "ctl.h"
+#include "loop.h"
 #include "tun.h"
 #include "uapi.h"
 #include "utils.h"
@@ -55,22 +56,25 @@ dev_add (Dev **head, int ep, const char *name, const char *socket_dir)
   d->mtu = tun_mtu (name);
   if (dev_up (d, tun_up (name)) < 0)
     goto fail;
-  ev.data.fd = d->tun;
-  if (epoll_ctl (ep, EPOLL_CTL_ADD, d->tun, &ev) < 0)
-    goto fail;
+  if (!io_mode ())
+    {
+      ev.data.fd = d->tun;
+      if (epoll_ctl (ep, EPOLL_CTL_ADD, d->tun, &ev) < 0)
+        goto fail;
+    }
   ev.data.fd = d->uapi;
   if (epoll_ctl (ep, EPOLL_CTL_ADD, d->uapi, &ev) < 0)
     {
       epoll_ctl (ep, EPOLL_CTL_DEL, d->tun, NULL);
       goto fail;
     }
-  if (d->udp4 >= 0)
+  if (!io_mode () && d->udp4 >= 0)
     {
       ev.data.fd = d->udp4;
       if (epoll_ctl (ep, EPOLL_CTL_ADD, d->udp4, &ev) < 0)
         goto fail;
     }
-  if (d->udp6 >= 0)
+  if (!io_mode () && d->udp6 >= 0)
     {
       ev.data.fd = d->udp6;
       if (epoll_ctl (ep, EPOLL_CTL_ADD, d->udp6, &ev) < 0)
@@ -80,8 +84,11 @@ dev_add (Dev **head, int ep, const char *name, const char *socket_dir)
   if (epoll_ctl (ep, EPOLL_CTL_ADD, d->loop_event, &ev) < 0)
     goto fail;
   d->udp_seen = d->udp_gen;
+  io_list_lock ();
   d->next = *head;
   *head = d;
+  io_list_unlock ();
+  io_notify ();
   dbg ("(%s) add", name);
   return 0;
 
