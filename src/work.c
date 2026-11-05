@@ -50,7 +50,7 @@ struct Shard
   unsigned type_n[2];
   unsigned *freeq[2];
   unsigned *readyq;
-  unsigned free_head[2], free_n[2];
+  unsigned free_n[2];
   unsigned ready_head, ready_n;
   _Atomic unsigned ready_sig;
   uint64_t last_pop;
@@ -246,7 +246,7 @@ int
 work_start (void (*run) (WorkJob *), void (*commit) (WorkJob *, unsigned))
 {
   unsigned nw, made = 0, lo = 0, base, rem;
-  memset (&g, 0, sizeof (g));
+  memset (g.done_prev, 0, sizeof (g) - (size_t) ((char *) g.done_prev - (char *) &g));
   g.event = -1;
   for (unsigned i = 0; i < SLOT_N; i++)
     g.done_prev[i] = g.done_next[i] = SLOT_N;
@@ -323,7 +323,7 @@ fail:
   shards_free ();
   if (g.event >= 0)
     close (g.event);
-  memset (&g, 0, sizeof (g));
+  memset (g.done_prev, 0, sizeof (g) - (size_t) ((char *) g.done_prev - (char *) &g));
   g.event = -1;
   return -1;
 }
@@ -344,9 +344,7 @@ work_reserve (unsigned type)
       pthread_mutex_lock (&s->lock);
       if (s->free_n[type])
         {
-          unsigned idx = s->freeq[type][s->free_head[type]];
-          s->free_head[type] = (s->free_head[type] + 1U) % s->type_n[type];
-          s->free_n[type]--;
+          unsigned idx = s->freeq[type][--s->free_n[type]];
           j = &g.slot[idx];
           atomic_store_explicit (&j->state, SLOT_RESERVED,
                                  memory_order_relaxed);
@@ -374,9 +372,7 @@ work_reserve_run (unsigned type, WorkJob **out, unsigned want)
       pthread_mutex_lock (&s->lock);
       while (m < want && s->free_n[type])
         {
-          unsigned idx = s->freeq[type][s->free_head[type]];
-          s->free_head[type] = (s->free_head[type] + 1U) % s->type_n[type];
-          s->free_n[type]--;
+          unsigned idx = s->freeq[type][--s->free_n[type]];
           out[m] = &g.slot[idx];
           atomic_store_explicit (&out[m]->state, SLOT_RESERVED,
                                  memory_order_relaxed);
@@ -392,7 +388,7 @@ work_reserve_run (unsigned type, WorkJob **out, unsigned want)
 void
 work_release (WorkJob *j, unsigned type)
 {
-  unsigned idx, tail;
+  unsigned idx;
   Shard *s;
   if (!j || type > WORK_IN)
     return;
@@ -400,9 +396,7 @@ work_release (WorkJob *j, unsigned type)
   s = shard_get (idx);
   pthread_mutex_lock (&s->lock);
   atomic_store_explicit (&j->state, SLOT_FREE, memory_order_release);
-  tail = (s->free_head[type] + s->free_n[type]) % s->type_n[type];
-  s->freeq[type][tail] = idx;
-  s->free_n[type]++;
+  s->freeq[type][s->free_n[type]++] = idx;
   pthread_mutex_unlock (&s->lock);
 }
 
@@ -417,12 +411,9 @@ work_release_run (WorkJob **jobs, unsigned n, unsigned type)
   for (unsigned i = 0; i < n; i++)
     {
       unsigned idx = (unsigned)(jobs[i] - g.slot);
-      unsigned tail;
       atomic_store_explicit (&jobs[i]->state, SLOT_FREE,
                              memory_order_release);
-      tail = (s->free_head[type] + s->free_n[type]) % s->type_n[type];
-      s->freeq[type][tail] = idx;
-      s->free_n[type]++;
+      s->freeq[type][s->free_n[type]++] = idx;
     }
   pthread_mutex_unlock (&s->lock);
 }
@@ -499,7 +490,7 @@ commit_batch_release (WorkJob *first, Peer *p, unsigned type)
       while (first && shard_get ((unsigned)(first - g.slot)) == s)
         {
           WorkJob *j = first;
-          unsigned idx, tail;
+          unsigned idx;
           first = j->next;
           atomic_fetch_sub_explicit (&p->work_ref, 1,
                                      memory_order_release);
@@ -507,9 +498,7 @@ commit_batch_release (WorkJob *first, Peer *p, unsigned type)
           s->active--;
           atomic_store_explicit (&j->state, SLOT_FREE,
                                  memory_order_release);
-          tail = (s->free_head[type] + s->free_n[type]) % s->type_n[type];
-          s->freeq[type][tail] = idx;
-          s->free_n[type]++;
+          s->freeq[type][s->free_n[type]++] = idx;
         }
       pthread_mutex_unlock (&s->lock);
     }
@@ -768,7 +757,7 @@ work_stop (void)
   shards_free ();
   if (g.event >= 0)
     close (g.event);
-  memset (&g, 0, sizeof (g));
+  memset (g.done_prev, 0, sizeof (g) - (size_t) ((char *) g.done_prev - (char *) &g));
   g.event = -1;
 }
 
