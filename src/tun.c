@@ -51,6 +51,12 @@
 #ifndef VIRTIO_NET_HDR_GSO_UDP_L4
 #define VIRTIO_NET_HDR_GSO_UDP_L4 5
 #endif
+#ifndef IFLA_INET6_ADDR_GEN_MODE
+#define IFLA_INET6_ADDR_GEN_MODE 8
+#endif
+#ifndef IN6_ADDR_GEN_MODE_NONE
+#define IN6_ADDR_GEN_MODE_NONE 1
+#endif
 
 enum
 {
@@ -169,6 +175,70 @@ tun_vnet_setup (int fd, bool *vnet, bool *udp_gso)
   return true;
 }
 
+static bool
+tun_genmode_none (const char *name)
+{
+  struct
+  {
+    struct nlmsghdr nh;
+    struct ifinfomsg ifm;
+    uint8_t attrs[64];
+  } req = { 0 };
+  struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+  struct rtattr *spec, *inet6, *mode;
+  struct nlmsghdr *nh;
+  uint8_t buf[512];
+  unsigned idx = if_nametoindex (name);
+  ssize_t n;
+  int fd;
+  bool ok = false;
+  if (!idx)
+    return false;
+  req.nh.nlmsg_type = RTM_NEWLINK;
+  req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.nh.nlmsg_len = NLMSG_LENGTH (sizeof (req.ifm));
+  req.ifm.ifi_index = (int)idx;
+  spec = (void *)req.attrs;
+  spec->rta_type = IFLA_AF_SPEC;
+  inet6 = RTA_DATA (spec);
+  inet6->rta_type = AF_INET6;
+  mode = RTA_DATA (inet6);
+  mode->rta_type = IFLA_INET6_ADDR_GEN_MODE;
+  mode->rta_len = RTA_LENGTH (sizeof (uint8_t));
+  *(uint8_t *)RTA_DATA (mode) = IN6_ADDR_GEN_MODE_NONE;
+  inet6->rta_len = RTA_LENGTH (RTA_ALIGN (mode->rta_len));
+  spec->rta_len = RTA_LENGTH (RTA_ALIGN (inet6->rta_len));
+  req.nh.nlmsg_len += RTA_ALIGN (spec->rta_len);
+  fd = socket (AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (fd < 0)
+    return false;
+  if (sendto (fd, &req, req.nh.nlmsg_len, 0, (struct sockaddr *)&sa,
+              sizeof (sa))
+      != (ssize_t)req.nh.nlmsg_len)
+    goto out;
+  do
+    n = recv (fd, buf, sizeof (buf), 0);
+  while (n < 0 && errno == EINTR);
+  if (n < 0)
+    goto out;
+  for (nh = (void *)buf; NLMSG_OK (nh, (unsigned)n);
+       nh = NLMSG_NEXT (nh, n))
+    {
+      if (nh->nlmsg_type == NLMSG_ERROR)
+        {
+          struct nlmsgerr *e = NLMSG_DATA (nh);
+          if (!e->error)
+            ok = true;
+          else
+            errno = -e->error;
+          break;
+        }
+    }
+out:
+  close (fd);
+  return ok;
+}
+
 int
 tun_open (const char *name, bool *vnet, bool *udp_gso)
 {
@@ -194,7 +264,15 @@ tun_open (const char *name, bool *vnet, bool *udp_gso)
         }
       *vnet = false;
       *udp_gso = false;
-      return fd;
+      if (tun_genmode_none (name))
+        return fd;
+      close (fd);
+      return -1;
+    }
+  if (!tun_genmode_none (name))
+    {
+      close (fd);
+      return -1;
     }
   if (tun_vnet_setup (fd, vnet, udp_gso))
     return fd;
