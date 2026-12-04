@@ -1293,8 +1293,54 @@ out:
   sodium_memzero (cookie, sizeof (cookie));
 }
 
-static void
-data_get (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
+#define SPLIT_MAX_DATAGRAMS 64U
+
+static bool
+split_open (const uint8_t *buf, size_t off, size_t mlen, uint32_t li,
+            uint64_t cnt, const uint8_t key[KEY_LEN])
+{
+  const MsgData *m = (const void *)(buf + off);
+  uint8_t plain[PKT_MAX];
+  size_t n;
+  if (mlen < sizeof (*m) + TAG_LEN)
+    return false;
+  if (le32toh (m->recv) != li || le64toh (m->cnt) != cnt)
+    return false;
+  return aead_dec (plain, &n, buf + off + sizeof (*m), mlen - sizeof (*m),
+                   NULL, 0, cnt, key);
+}
+
+static size_t
+split_find (const uint8_t *buf, size_t len, uint32_t li, uint64_t cnt,
+            const uint8_t key[KEY_LEN])
+{
+  size_t min = sizeof (MsgData) + TAG_LEN;
+  size_t o, off, L;
+  unsigned tried = 0;
+  for (o = min; o + min <= len; o++)
+    {
+      const MsgData *m = (const void *)(buf + o);
+      if (le32toh (m->recv) != li || le64toh (m->cnt) != cnt + 1)
+        continue;
+      if (++tried > SPLIT_MAX_DATAGRAMS)
+        return 0;
+      L = o;
+      off = 0;
+      while (len - off > L)
+        {
+          if (!split_open (buf, off, L, li, cnt + off / L, key))
+            break;
+          off += L;
+        }
+      if (len - off >= min && len - off <= L
+          && split_open (buf, off, len - off, li, cnt + off / L, key))
+        return L;
+    }
+  return 0;
+}
+
+static bool
+data_get_r (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
 {
   const MsgData *m = (const void *)buf;
   uint8_t plain[PKT_MAX];
@@ -1309,13 +1355,13 @@ data_get (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
   uint8_t key[KEY_LEN];
   uint64_t now = data_now ();
   if (len < sizeof (*m) + TAG_LEN)
-    return;
+    return false;
   pthread_mutex_lock (&d->data_lock);
   e = idx_fnd (d->idx, li);
   if (!e || e->type != IDX_KP)
     {
       pthread_mutex_unlock (&d->data_lock);
-      return;
+      return false;
     }
   k = e->ptr;
   if (!k->ok || now - k->born
@@ -1323,7 +1369,7 @@ data_get (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
       || cnt >= REPLAY_LIMIT)
     {
       pthread_mutex_unlock (&d->data_lock);
-      return;
+      return false;
     }
   memcpy (key, k->rx, sizeof (key));
   pthread_mutex_unlock (&d->data_lock);
@@ -1331,7 +1377,7 @@ data_get (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
                  key))
     {
       sodium_memzero (key, sizeof (key));
-      return;
+      return false;
     }
   sodium_memzero (key, sizeof (key));
   pthread_mutex_lock (&d->data_lock);
@@ -1340,13 +1386,13 @@ data_get (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
       || !replay_update (&k->replay, cnt))
     {
       pthread_mutex_unlock (&d->data_lock);
-      return;
+      return true;
     }
   p = k->peer;
   if (!p)
     {
       pthread_mutex_unlock (&d->data_lock);
-      return;
+      return true;
     }
   bool promoted = kp_promote (d, p, k);
   roam (p, src);
@@ -1372,7 +1418,7 @@ data_get (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
     }
   pthread_mutex_unlock (&d->data_lock);
   if (!n)
-    return;
+    return true;
   if (plain[0])
     ka_received (d, p, now);
   if (n >= 20 && (plain[0] >> 4) == 4)
@@ -1382,7 +1428,7 @@ data_get (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
       iplen = ((size_t)plain[2] << 8) | plain[3];
       sip = plain + 12;
       if (ihl < 20 || ihl > iplen)
-        return;
+        return true;
     }
   else if (n >= 40 && (plain[0] >> 4) == 6)
     {
@@ -1391,11 +1437,52 @@ data_get (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
       sip = plain + 8;
     }
   else
-    return;
+    return true;
   if (iplen > n || aip_fnd (d, af, sip) != p)
-    return;
+    return true;
   gro_write (d, plain, iplen);
   data_gro_flush (d);
+  return true;
+}
+
+static void
+data_get (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
+{
+  const MsgData *m = (const void *)buf;
+  uint32_t li;
+  uint64_t cnt;
+  uint8_t key[KEY_LEN];
+  size_t L, off;
+  Idx *e;
+  Kp *k;
+  if (data_get_r (d, src, buf, len))
+    return;
+  if (len < 2 * (sizeof (*m) + TAG_LEN))
+    return;
+  li = le32toh (m->recv);
+  cnt = le64toh (m->cnt);
+  pthread_mutex_lock (&d->data_lock);
+  e = idx_fnd (d->idx, li);
+  if (!e || e->type != IDX_KP || !(k = e->ptr) || !k->ok
+      || data_now () - k->born >= awg_hi_ms (&d->awg.reject_after, REJECT_MS)
+      || cnt >= REPLAY_LIMIT)
+    {
+      pthread_mutex_unlock (&d->data_lock);
+      return;
+    }
+  memcpy (key, k->rx, sizeof (key));
+  pthread_mutex_unlock (&d->data_lock);
+  L = split_find (buf, len, li, cnt, key);
+  sodium_memzero (key, sizeof (key));
+  if (!L)
+    return;
+  off = 0;
+  while (len - off > L)
+    {
+      data_get_r (d, src, buf + off, L);
+      off += L;
+    }
+  data_get_r (d, src, buf + off, len - off);
 }
 
 void
@@ -1585,6 +1672,8 @@ data_udp_inline (Dev *d, const Ep *src, uint8_t *buf, size_t len,
   pthread_rwlock_unlock (&d->lock);
   data_work (&j);
   data_commit (&j, 1);
+  if (!j.ok)
+    data_get (d, src, buf, len);
   data_gro_flush (d);
 }
 
@@ -1891,8 +1980,17 @@ data_commit_one (WorkJob *j)
 {
   Dev *d = j->dev;
   Peer *p;
+  const uint8_t *rbuf = NULL;
+  size_t rlen = 0;
+  Ep rep;
   pthread_rwlock_rdlock (&d->lock);
   p = dev_peer_fnd (d, j->peer);
+  if (j->type == WORK_IN && !j->ok && j->src)
+    {
+      rbuf = j->src;
+      rlen = j->wire_len;
+      rep = j->ep;
+    }
   if (!j->ok || !p)
     goto out;
   if (j->type == WORK_OUT)
@@ -1943,6 +2041,8 @@ data_commit_one (WorkJob *j)
   commit_in_deliver (d, p, j, now);
 out:
   pthread_rwlock_unlock (&d->lock);
+  if (rbuf)
+    data_get (d, &rep, rbuf, rlen);
 }
 
 static void
@@ -1952,6 +2052,10 @@ data_commit_in_batch (WorkJob *j, unsigned n)
   Peer *p;
   WorkJob *it;
   bool pass[UDP_BATCH_MAX];
+  const uint8_t *rbuf[UDP_BATCH_MAX];
+  size_t rlen[UDP_BATCH_MAX];
+  Ep rep[UDP_BATCH_MAX];
+  unsigned rn = 0;
   unsigned i = 0;
   uint64_t now = data_now ();
   pthread_rwlock_rdlock (&d->lock);
@@ -1972,7 +2076,16 @@ data_commit_in_batch (WorkJob *j, unsigned n)
         Kp *k;
         pass[i] = false;
         if (!it->ok)
-          continue;
+          {
+            if (it->src)
+              {
+                rbuf[rn] = it->src;
+                rlen[rn] = it->wire_len;
+                rep[rn] = it->ep;
+                rn++;
+              }
+            continue;
+          }
         e = idx_fnd (d->idx, it->receiver);
         if (!e || e->type != IDX_KP || !(k = e->ptr) || !k->ok || k->peer != p
             || !replay_update (&k->replay, it->cnt))
@@ -2014,6 +2127,8 @@ data_commit_in_batch (WorkJob *j, unsigned n)
     if (pass[i])
       commit_in_deliver (d, p, it, now);
   pthread_rwlock_unlock (&d->lock);
+  for (i = 0; i < rn; i++)
+    data_get (d, &rep[i], rbuf[i], rlen[i]);
 }
 
 void
