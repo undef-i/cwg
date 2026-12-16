@@ -1,13 +1,16 @@
 #include "wire.h"
 #include "work.h"
 #include "device.h"
+#include "utils.h"
 
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -71,6 +74,8 @@ static struct
   atomic_uint done_sig;
   unsigned hnd_seen;
   atomic_bool stopping;
+  atomic_uint active_n;
+  unsigned trim_pending;
   bool started;
   bool inline_always;
   pthread_t commit_thread;
@@ -83,6 +88,8 @@ static pthread_mutex_t hnd_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t chain_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void *commit_main (void *);
+static bool work_trim (void);
+static unsigned active_total (void);
 
 static Shard *
 shard_get (unsigned idx)
@@ -296,10 +303,9 @@ work_start (void (*run) (WorkJob *), void (*commit) (WorkJob *, unsigned))
       s->cond_ok = true;
     }
   for (; made < nw; made++)
-    if (pthread_create (&g.shard[made].thread, NULL, worker, &g.shard[made]))
+    if (thread_create (&g.shard[made].thread, worker, &g.shard[made]))
       break;
-  if (made == nw
-      && !pthread_create (&g.commit_thread, NULL, commit_main, NULL))
+  if (made == nw && !thread_create (&g.commit_thread, commit_main, NULL))
     g.commit_ok = true;
   if (!g.commit_ok)
     {
@@ -441,6 +447,7 @@ work_submit (WorkJob *j)
   s->readyq[tail] = idx;
   s->ready_n++;
   s->active++;
+  atomic_fetch_add_explicit (&g.active_n, 1, memory_order_relaxed);
   atomic_fetch_add_explicit (&s->ready_sig, 1, memory_order_relaxed);
   pthread_cond_signal (&s->ready);
   pthread_mutex_unlock (&s->lock);
@@ -475,6 +482,7 @@ work_submit_run (WorkJob **jobs, unsigned n)
       s->ready_n++;
     }
   s->active += n;
+  atomic_fetch_add_explicit (&g.active_n, n, memory_order_relaxed);
   atomic_fetch_add_explicit (&s->ready_sig, n, memory_order_relaxed);
   pthread_cond_signal (&s->ready);
   pthread_mutex_unlock (&s->lock);
@@ -486,6 +494,7 @@ commit_batch_release (WorkJob *first, Peer *p, unsigned type)
   while (first)
     {
       Shard *s = shard_get ((unsigned)(first - g.slot));
+      unsigned run = 0;
       pthread_mutex_lock (&s->lock);
       while (first && shard_get ((unsigned)(first - g.slot)) == s)
         {
@@ -496,18 +505,21 @@ commit_batch_release (WorkJob *first, Peer *p, unsigned type)
                                      memory_order_release);
           idx = (unsigned)(j - g.slot);
           s->active--;
+          run++;
           atomic_store_explicit (&j->state, SLOT_FREE,
                                  memory_order_release);
           s->freeq[type][s->free_n[type]++] = idx;
         }
+      atomic_fetch_sub_explicit (&g.active_n, run, memory_order_relaxed);
       pthread_mutex_unlock (&s->lock);
     }
 }
 
-static int
+static unsigned
 hnd_run (void)
 {
   uint64_t value;
+  unsigned committed = 0;
   while (read (g.event, &value, sizeof (value)) > 0)
     ;
   for (;;)
@@ -575,13 +587,14 @@ hnd_run (void)
           if (!first)
             continue;
           progress = true;
+          committed += bn;
           g.commit (first, bn);
           commit_batch_release (first, p, type);
         }
       if (!progress)
         break;
     }
-  return 0;
+  return committed;
 }
 
 
@@ -611,6 +624,7 @@ work_commit_run (WorkJob **jobs, unsigned n)
       done_push (s, idx);
     }
   s->active += n;
+  atomic_fetch_add_explicit (&g.active_n, n, memory_order_relaxed);
   pthread_mutex_unlock (&s->lock);
   uint64_t one = 1;
   write (g.event, &one, sizeof (one));
@@ -662,6 +676,7 @@ work_try_inline (WorkJob **jobs, unsigned n)
       done_push (s, idx);
     }
   s->active += n;
+  atomic_fetch_add_explicit (&g.active_n, n, memory_order_relaxed);
   pthread_mutex_unlock (&s->lock);
   uint64_t one = 1;
   write (g.event, &one, sizeof (one));
@@ -669,7 +684,6 @@ work_try_inline (WorkJob **jobs, unsigned n)
 int
 work_hnd (void)
 {
-  int rc;
   unsigned sig;
   pthread_mutex_lock (&hnd_lock);
   sig = atomic_load_explicit (&g.done_sig, memory_order_relaxed);
@@ -679,9 +693,9 @@ work_hnd (void)
       return 0;
     }
   g.hnd_seen = sig;
-  rc = hnd_run ();
+  g.trim_pending += hnd_run ();
   pthread_mutex_unlock (&hnd_lock);
-  return rc;
+  return 0;
 }
 
 static unsigned
@@ -765,4 +779,75 @@ unsigned
 work_count (void)
 {
   return g.nshard;
+}
+
+static bool
+page_free (const bool *free_slot, uintptr_t base, uintptr_t end)
+{
+  uintptr_t lo = (uintptr_t)g.slot;
+  unsigned first, last;
+  if (base < lo)
+    return false;
+  first = (unsigned)((base - lo) / sizeof (WorkJob));
+  last = (unsigned)((end - 1 - lo) / sizeof (WorkJob));
+  if (last >= SLOT_N)
+    return false;
+  for (unsigned i = first; i <= last; i++)
+    if (!free_slot[i])
+      return false;
+  return true;
+}
+
+static bool
+work_trim (void)
+{
+  bool free_slot[SLOT_N] = { 0 };
+  uintptr_t base, end, run;
+  long page;
+
+  if (!g.started || !g.nshard)
+    return false;
+  page = sysconf (_SC_PAGESIZE);
+  if (page <= 0)
+    return false;
+  for (unsigned i = 0; i < g.nshard; i++)
+    pthread_mutex_lock (&g.shard[i].lock);
+  for (unsigned i = 0; i < g.nshard; i++)
+    for (unsigned t = 0; t < 2; t++)
+      for (unsigned k = 0; k < g.shard[i].free_n[t]; k++)
+        free_slot[g.shard[i].freeq[t][k]] = true;
+  base = (uintptr_t)g.slot;
+  end = base + sizeof (g.slot);
+  base = (base + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
+  end &= ~((uintptr_t)page - 1);
+  run = 0;
+  for (uintptr_t p = base; p < end; p += (uintptr_t)page)
+    {
+      if (page_free (free_slot, p, p + (uintptr_t)page))
+        {
+          if (!run)
+            run = p;
+        }
+      else if (run)
+        {
+          madvise ((void *)run, p - run, MADV_DONTNEED);
+          run = 0;
+        }
+    }
+  if (run)
+    madvise ((void *)run, end - run, MADV_DONTNEED);
+  for (unsigned i = 0; i < g.nshard; i++)
+    pthread_mutex_unlock (&g.shard[i].lock);
+  return true;
+}
+
+void
+work_maybe_trim (void)
+{
+  pthread_mutex_lock (&hnd_lock);
+  if (g.trim_pending >= SLOT_N
+      && !atomic_load_explicit (&g.active_n, memory_order_relaxed)
+      && work_trim ())
+    g.trim_pending = 0;
+  pthread_mutex_unlock (&hnd_lock);
 }

@@ -5,6 +5,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+int
+thread_create (pthread_t *th, void *(*fn) (void *), void *arg)
+{
+  pthread_attr_t attr;
+  int rc;
+
+  if (pthread_attr_init (&attr))
+    return -1;
+  pthread_attr_setstacksize (&attr, 512U * 1024U);
+  rc = pthread_create (th, &attr, fn, arg);
+  pthread_attr_destroy (&attr);
+  return rc ? -1 : 0;
+}
+
 static int
 hex_v (char c)
 {

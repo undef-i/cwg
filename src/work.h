@@ -53,4 +53,5 @@ void work_try_inline (WorkJob **jobs, unsigned n);
 void work_commit_run (WorkJob **jobs, unsigned n);
 void work_drain (void);
 void work_stop (void);
+void work_maybe_trim (void);
 unsigned work_count (void);

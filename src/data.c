@@ -4,6 +4,7 @@
 #include "cookie.h"
 #include "crypto.h"
 #include "tun.h"
+#include "utils.h"
 #include "wire.h"
 
 #include <arpa/inet.h>
@@ -14,7 +15,9 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 enum
 {
@@ -515,12 +518,16 @@ data_send (Dev *d, Peer *p, const uint8_t *in, size_t len)
   return true;
 }
 
-static void
-gro_flush_locked (Dev *d)
+static unsigned
+gro_flush_locked (Dev *d, bool *keep)
 {
+  unsigned flushed = 0;
   while (d->gro_head >= 0)
     {
       size_t selected = (size_t)d->gro_head;
+      flushed++;
+      if (keep)
+        keep[selected] = true;
       if (tun_write_gso (d->tun, d->tun_vnet, d->gro[selected].buf,
                          d->gro[selected].len,
                          d->gro[selected].merged ? d->gro[selected].gso_size
@@ -538,13 +545,21 @@ gro_flush_locked (Dev *d)
       d->gro[selected].next = d->gro[selected].prev = -1;
       d->gro[selected].coalesce = false;
     }
+  return flushed;
 }
 
 void
 data_gro_flush (Dev *d)
 {
+  bool keep[GRO_BATCH_SIZE] = { 0 };
   pthread_mutex_lock (&d->gro_lock);
-  gro_flush_locked (d);
+  if (gro_flush_locked (d, keep))
+    for (unsigned i = 0; i < GRO_BATCH_SIZE; i++)
+      if (d->gro[i].buf && !keep[i])
+        {
+          free (d->gro[i].buf);
+          d->gro[i].buf = NULL;
+        }
   pthread_mutex_unlock (&d->gro_lock);
 }
 
@@ -571,7 +586,7 @@ gro_write_locked (Dev *d, const uint8_t *buf, size_t len)
   bool coalesce = candidate && (!udp || d->tun_udp_gso);
   if (!d->tun_vnet)
     {
-      gro_flush_locked (d);
+      gro_flush_locked (d, NULL);
       if (tun_write (d->tun, d->tun_vnet, (uint8_t *)buf, len) != (ssize_t)len)
         err ("(%s) tun write: %s", d->name, strerror (errno));
       return;
@@ -630,7 +645,7 @@ gro_write_locked (Dev *d, const uint8_t *buf, size_t len)
   if (empty == sizeof (d->gro) / sizeof (d->gro[0]))
     {
       /* The flow table is full. Flush this batch before accepting another flow. */
-      gro_flush_locked (d);
+      gro_flush_locked (d, NULL);
       empty = 0;
     }
   if (!d->gro[empty].buf)
@@ -1845,7 +1860,22 @@ hs_worker (void *arg)
       pthread_mutex_lock (&d->hs_lock);
       d->hs_active--;
       if (!d->hs_n && !d->hs_active)
-        pthread_cond_broadcast (&d->hs_idle);
+        {
+          static long page;
+          uintptr_t lo, hi;
+          pthread_cond_broadcast (&d->hs_idle);
+          if (!page)
+            page = sysconf (_SC_PAGESIZE);
+          lo = (uintptr_t)d->hs;
+          hi = lo + HS_QUEUE_CAP * sizeof (*d->hs);
+          if (page > 0)
+            {
+              lo = (lo + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
+              hi &= ~((uintptr_t)page - 1);
+              if (hi > lo)
+                madvise ((void *)lo, hi - lo, MADV_DONTNEED);
+            }
+        }
       pthread_mutex_unlock (&d->hs_lock);
     }
 }
@@ -1853,7 +1883,7 @@ hs_worker (void *arg)
 int
 data_hs_start (Dev *d)
 {
-  return pthread_create (&d->hs_thread, NULL, hs_worker, d) ? -1 : 0;
+  return thread_create (&d->hs_thread, hs_worker, d);
 }
 
 void

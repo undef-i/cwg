@@ -8,6 +8,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <signal.h>
 #include <sodium.h>
 #include <stdio.h>
@@ -107,6 +110,12 @@ main (int argc, char **argv)
   bool inherited;
   int rc = 1;
 
+#ifdef __GLIBC__
+  mallopt (M_ARENA_MAX, 1);
+  mallopt (M_TRIM_THRESHOLD, 32768);
+  mallopt (M_TOP_PAD, 0);
+  mallopt (M_MMAP_THRESHOLD, 32768);
+#endif
   arg0 = arg0 ? arg0 + 1 : argv[0];
   direct = strcmp (arg0, "wireguard-go") && strcmp (arg0, "amneziawg-go");
   if (!strcmp (arg0, "wireguard-go"))

@@ -548,7 +548,7 @@ uapi_hnd (Dev *d)
       d->uapi_n++;
       pthread_mutex_unlock (&d->uapi_lock);
       pthread_t thread;
-      if (pthread_create (&thread, NULL, conn_run, conn))
+      if (thread_create (&thread, conn_run, conn))
         {
           pthread_mutex_lock (&d->uapi_lock);
           d->uapi_conn = conn->next;

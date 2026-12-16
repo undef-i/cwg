@@ -3,6 +3,7 @@
 #include "data.h"
 #include "tun.h"
 #include "uapi.h"
+#include "utils.h"
 #include "work.h"
 
 #include <errno.h>
@@ -394,7 +395,7 @@ io_start (Dev **headp)
         }
       if ((t->udp && !t->pkt) || (!t->udp && (!t->buf || !t->gso)))
         goto fail;
-      if (pthread_create (&t->th, NULL, io_main, t) != 0)
+      if (thread_create (&t->th, io_main, t))
         goto fail;
       t->started = true;
     }
@@ -580,9 +581,12 @@ loop_run (Dev *head, int ctl)
             continue;
           goto fail;
         }
+      bool timer_only = n > 0;
       for (int i = 0; i < n; i++)
         {
           int kind = FD_NONE;
+          if (arr[i].data.fd != timer)
+            timer_only = false;
           if (ctl >= 0 && arr[i].data.fd == ctl)
             {
               if (ctl_hnd (ctl, &head, ep) < 0)
@@ -757,6 +761,8 @@ loop_run (Dev *head, int ctl)
             }
           d = next;
         }
+      if (timer_only)
+        work_maybe_trim ();
     }
   io_join ();
   dev_all_del (&head, ep);
