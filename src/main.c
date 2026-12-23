@@ -182,15 +182,18 @@ main (int argc, char **argv)
       return 1;
     }
 
-  if (!inherited && ctl_add (name, socket_dir) == 0)
-    return 0;
-  if (errno != ENOENT && errno != ECONNREFUSED)
+  if (!inherited)
     {
-      err ("%s: master: %s", name, strerror (errno));
-      return 1;
+      if (ctl_add (name, socket_dir) == 0)
+        return 0;
+      if (errno != ENOENT && errno != ECONNREFUSED)
+        {
+          err ("%s: master: %s", name, strerror (errno));
+          return 1;
+        }
+      if (errno == ECONNREFUSED)
+        unlink (CTL_PATH);
     }
-  if (errno == ECONNREFUSED)
-    unlink (CTL_PATH);
 
   if (!fg)
     {
