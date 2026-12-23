@@ -322,6 +322,8 @@ io_main (void *arg)
             }
           if (t->udp)
             {
+              atomic_store_explicit (&d->gro_defer, true,
+                                     memory_order_relaxed);
               for (;;)
                 {
                   int nr = udp_recv_batch (fd, t->pkt, UDP_BATCH_MAX);
@@ -332,6 +334,9 @@ io_main (void *arg)
                     }
                   break;
                 }
+              atomic_store_explicit (&d->gro_defer, false,
+                                     memory_order_relaxed);
+              data_gro_flush (d);
             }
           else
             {
@@ -554,6 +559,7 @@ loop_run (Dev *head, int ctl)
   if (io && io_start (&head) < 0)
     goto fail;
 
+  uint64_t armed = UINT64_MAX;
   while (!g_stop && head)
     {
       uint64_t now = data_now (), next = 0;
@@ -565,14 +571,18 @@ loop_run (Dev *head, int ctl)
           if (due && (!next || due < next))
             next = due;
         }
-      struct itimerspec its = { 0 };
-      if (next)
+      if ((next && (next < armed || armed <= now)) || (!next && armed))
         {
-          its.it_value.tv_sec = (time_t)(next / 1000U);
-          its.it_value.tv_nsec = (long)(next % 1000U) * 1000000L;
+          struct itimerspec its = { 0 };
+          if (next)
+            {
+              its.it_value.tv_sec = (time_t)(next / 1000U);
+              its.it_value.tv_nsec = (long)(next % 1000U) * 1000000L;
+            }
+          if (timerfd_settime (timer, TFD_TIMER_ABSTIME, &its, NULL) < 0)
+            goto fail;
+          armed = next;
         }
-      if (timerfd_settime (timer, TFD_TIMER_ABSTIME, &its, NULL) < 0)
-        goto fail;
       int n = epoll_wait (ep, arr, 64, -1);
       work_hnd ();
       if (n < 0)
@@ -688,6 +698,8 @@ loop_run (Dev *head, int ctl)
             }
           if (kind == FD_UDP)
             {
+              atomic_store_explicit (&d->gro_defer, true,
+                                     memory_order_relaxed);
               for (;;)
                 {
                   int nr = udp_recv_batch (arr[i].data.fd, pkt, UDP_BATCH_MAX);
@@ -704,6 +716,9 @@ loop_run (Dev *head, int ctl)
                     continue;
                   break;
                 }
+              atomic_store_explicit (&d->gro_defer, false,
+                                     memory_order_relaxed);
+              data_gro_flush (d);
               continue;
             }
           if (kind == FD_LOOP_EVENT)
@@ -745,6 +760,8 @@ loop_run (Dev *head, int ctl)
         }
       work_hnd ();
       now = data_now ();
+      if (next && now < next && !timer_only)
+        continue;
       for (Dev *d = head; d;)
         {
           Dev *next = d->next;

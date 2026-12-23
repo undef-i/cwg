@@ -24,6 +24,7 @@ typedef struct
 {
   Ep ep;
   size_t len;
+  uint8_t *ptr;
   uint8_t buf[UDP_PACKET_MAX];
 } UdpPacket;
 

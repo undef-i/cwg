@@ -551,15 +551,10 @@ gro_flush_locked (Dev *d, bool *keep)
 void
 data_gro_flush (Dev *d)
 {
-  bool keep[GRO_BATCH_SIZE] = { 0 };
+  if (atomic_load_explicit (&d->gro_defer, memory_order_relaxed))
+    return;
   pthread_mutex_lock (&d->gro_lock);
-  if (gro_flush_locked (d, keep))
-    for (unsigned i = 0; i < GRO_BATCH_SIZE; i++)
-      if (d->gro[i].buf && !keep[i])
-        {
-          free (d->gro[i].buf);
-          d->gro[i].buf = NULL;
-        }
+  gro_flush_locked (d, NULL);
   pthread_mutex_unlock (&d->gro_lock);
 }
 
@@ -574,6 +569,24 @@ gro_candidate (const uint8_t *buf, size_t len)
                || (buf[9] == IPPROTO_UDP && len >= 28U));
   return (buf[6] == IPPROTO_TCP && len >= 60U)
          || (buf[6] == IPPROTO_UDP && len >= 48U);
+}
+
+static bool
+gro_reserve (Dev *d, size_t i, size_t need)
+{
+  size_t cap;
+  uint8_t *buf;
+  if (d->gro[i].cap >= need)
+    return true;
+  cap = d->gro[i].cap ? d->gro[i].cap : 2048;
+  while (cap < need)
+    cap *= 2;
+  buf = realloc (d->gro[i].buf, cap);
+  if (!buf)
+    return false;
+  d->gro[i].buf = buf;
+  d->gro[i].cap = cap;
+  return true;
 }
 
 static void
@@ -620,6 +633,8 @@ gro_write_locked (Dev *d, const uint8_t *buf, size_t len)
             break;
           continue;
         }
+      if (!gro_reserve (d, i, d->gro[i].len + len))
+        continue;
       gso_size = d->gro[i].buf[(d->gro[i].buf[0] >> 4) == 6 ? 6 : 9]
                          == IPPROTO_TCP
                      ? tun_gro_tcp (d->gro[i].buf, &d->gro[i].len,
@@ -648,9 +663,7 @@ gro_write_locked (Dev *d, const uint8_t *buf, size_t len)
       gro_flush_locked (d, NULL);
       empty = 0;
     }
-  if (!d->gro[empty].buf)
-    d->gro[empty].buf = malloc (PKT_MAX);
-  if (!d->gro[empty].buf)
+  if (!gro_reserve (d, empty, len))
     {
       err ("(%s) GRO allocation: %s", d->name, strerror (errno));
       return;
@@ -686,7 +699,10 @@ out_job (Dev *d, Peer *p, const uint8_t *buf, size_t len, WorkJob *j)
   if (sizeof (MsgData) + pad + TAG_LEN + d->awg.s[AWG_DATA]
       > sizeof (j->buf))
     return false;
-  memset (j, 0, offsetof (WorkJob, buf));
+  j->ok = false;
+  j->pre = false;
+  j->wire_len = 0;
+  j->src = NULL;
   pthread_mutex_lock (&d->data_lock);
   if (!kp_live (d, &p->kp, data_now ()))
     {
@@ -988,7 +1004,8 @@ tun_batch_start (TunBatch *b, Peer *p)
 }
 
 static bool
-tun_batch_defer (TunBatch *b, const uint8_t *buf, size_t len)
+tun_batch_defer (TunBatch *b, const uint8_t *hdr, size_t hdr_len,
+                 const uint8_t *payload, size_t payload_len)
 {
   uint8_t *copy;
   if (b->defer_n == b->defer_cap)
@@ -1000,11 +1017,13 @@ tun_batch_defer (TunBatch *b, const uint8_t *buf, size_t len)
       b->defer = grown;
       b->defer_cap = cap;
     }
+  size_t len = hdr_len + payload_len;
   copy = malloc (len ? len : 1U);
   if (!copy)
     return true;
-  if (len)
-    memcpy (copy, buf, len);
+  memcpy (copy, hdr, hdr_len);
+  if (payload_len)
+    memcpy (copy + hdr_len, payload, payload_len);
   b->defer[b->defer_n].buf = copy;
   b->defer[b->defer_n].len = len;
   b->defer_n++;
@@ -1012,10 +1031,12 @@ tun_batch_defer (TunBatch *b, const uint8_t *buf, size_t len)
 }
 
 static bool
-tun_batch_emit (void *arg, const uint8_t *buf, size_t len)
+tun_batch_emit (void *arg, const uint8_t *buf, size_t hdr_len,
+                const uint8_t *payload, size_t payload_len)
 {
   TunBatch *b = arg;
   Dev *d = b->dev;
+  size_t len = hdr_len + payload_len;
   const uint8_t *dst;
   int af;
   Peer *p;
@@ -1033,20 +1054,23 @@ tun_batch_emit (void *arg, const uint8_t *buf, size_t len)
     {
       tun_batch_retire (b);
       if (p == b->blocked || !tun_batch_start (b, p))
-        return tun_batch_defer (b, buf, len);
+        return tun_batch_defer (b, buf, hdr_len, payload, payload_len);
     }
   if (b->n >= b->cap || b->n >= b->limit)
     {
       tun_batch_retire (b);
       if (!tun_batch_start (b, p))
-        return tun_batch_defer (b, buf, len);
+        return tun_batch_defer (b, buf, hdr_len, payload, payload_len);
     }
   if (sizeof (MsgData) + len + awg_content_pad (&d->awg, len, d->mtu)
           + TAG_LEN + d->awg.s[AWG_DATA]
       > sizeof (b->jobs[0]->buf))
-    return tun_batch_defer (b, buf, len);
+    return tun_batch_defer (b, buf, hdr_len, payload, payload_len);
   j = b->jobs[b->n];
-  memset (j, 0, offsetof (WorkJob, buf));
+  j->ok = false;
+  j->pre = false;
+  j->wire_len = 0;
+  j->src = NULL;
   j->dev = d;
   j->owner = p;
   j->type = WORK_OUT;
@@ -1060,22 +1084,38 @@ tun_batch_emit (void *arg, const uint8_t *buf, size_t len)
   j->receiver = b->receiver;
   j->data_sent = len != 0;
   j->len = len;
+  if (len)
+    {
+      memcpy (j->buf + sizeof (MsgData), buf, hdr_len);
+      if (payload_len)
+        memcpy (j->buf + sizeof (MsgData) + hdr_len, payload, payload_len);
+    }
   if (len && !awg_content_pad (&b->awg, len, b->mtu))
     {
-      seal_job (j, buf);
+      seal_job (j, j->buf + sizeof (MsgData));
       sodium_memzero (j->key, sizeof (j->key));
       j->pre = true;
     }
-  else if (len)
-    memcpy (j->buf + sizeof (MsgData), buf, len);
   b->n++;
   return true;
 }
 
 static bool
-tun_batch_slow (void *arg, const uint8_t *buf, size_t len)
+tun_batch_slow (void *arg, const uint8_t *hdr, size_t hdr_len,
+                const uint8_t *payload, size_t payload_len)
 {
-  data_tun (arg, buf, len);
+  if (!payload_len)
+    {
+      data_tun (arg, hdr, hdr_len);
+      return true;
+    }
+  uint8_t *buf = malloc (hdr_len + payload_len);
+  if (!buf)
+    return true;
+  memcpy (buf, hdr, hdr_len);
+  memcpy (buf + hdr_len, payload, payload_len);
+  data_tun (arg, buf, hdr_len + payload_len);
+  free (buf);
   return true;
 }
 
@@ -1308,52 +1348,6 @@ out:
   sodium_memzero (cookie, sizeof (cookie));
 }
 
-#define SPLIT_MAX_DATAGRAMS 64U
-
-static bool
-split_open (const uint8_t *buf, size_t off, size_t mlen, uint32_t li,
-            uint64_t cnt, const uint8_t key[KEY_LEN])
-{
-  const MsgData *m = (const void *)(buf + off);
-  uint8_t plain[PKT_MAX];
-  size_t n;
-  if (mlen < sizeof (*m) + TAG_LEN)
-    return false;
-  if (le32toh (m->recv) != li || le64toh (m->cnt) != cnt)
-    return false;
-  return aead_dec (plain, &n, buf + off + sizeof (*m), mlen - sizeof (*m),
-                   NULL, 0, cnt, key);
-}
-
-static size_t
-split_find (const uint8_t *buf, size_t len, uint32_t li, uint64_t cnt,
-            const uint8_t key[KEY_LEN])
-{
-  size_t min = sizeof (MsgData) + TAG_LEN;
-  size_t o, off, L;
-  unsigned tried = 0;
-  for (o = min; o + min <= len; o++)
-    {
-      const MsgData *m = (const void *)(buf + o);
-      if (le32toh (m->recv) != li || le64toh (m->cnt) != cnt + 1)
-        continue;
-      if (++tried > SPLIT_MAX_DATAGRAMS)
-        return 0;
-      L = o;
-      off = 0;
-      while (len - off > L)
-        {
-          if (!split_open (buf, off, L, li, cnt + off / L, key))
-            break;
-          off += L;
-        }
-      if (len - off >= min && len - off <= L
-          && split_open (buf, off, len - off, li, cnt + off / L, key))
-        return L;
-    }
-  return 0;
-}
-
 static bool
 data_get_r (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
 {
@@ -1463,41 +1457,7 @@ data_get_r (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
 static void
 data_get (Dev *d, const Ep *src, const uint8_t *buf, size_t len)
 {
-  const MsgData *m = (const void *)buf;
-  uint32_t li;
-  uint64_t cnt;
-  uint8_t key[KEY_LEN];
-  size_t L, off;
-  Idx *e;
-  Kp *k;
-  if (data_get_r (d, src, buf, len))
-    return;
-  if (len < 2 * (sizeof (*m) + TAG_LEN))
-    return;
-  li = le32toh (m->recv);
-  cnt = le64toh (m->cnt);
-  pthread_mutex_lock (&d->data_lock);
-  e = idx_fnd (d->idx, li);
-  if (!e || e->type != IDX_KP || !(k = e->ptr) || !k->ok
-      || data_now () - k->born >= awg_hi_ms (&d->awg.reject_after, REJECT_MS)
-      || cnt >= REPLAY_LIMIT)
-    {
-      pthread_mutex_unlock (&d->data_lock);
-      return;
-    }
-  memcpy (key, k->rx, sizeof (key));
-  pthread_mutex_unlock (&d->data_lock);
-  L = split_find (buf, len, li, cnt, key);
-  sodium_memzero (key, sizeof (key));
-  if (!L)
-    return;
-  off = 0;
-  while (len - off > L)
-    {
-      data_get_r (d, src, buf + off, L);
-      off += L;
-    }
-  data_get_r (d, src, buf + off, len - off);
+  data_get_r (d, src, buf, len);
 }
 
 void
@@ -1716,7 +1676,7 @@ data_udp_batch (Dev *d, UdpPacket *pkts, unsigned n)
   pthread_rwlock_unlock (&d->lock);
   for (i = 0; i < n; i++)
     {
-      uint8_t *buf = pkts[i].buf;
+      uint8_t *buf = pkts[i].ptr;
       size_t len = pkts[i].len;
       unsigned type;
       const MsgData *mm;
@@ -1771,7 +1731,10 @@ data_udp_batch (Dev *d, UdpPacket *pkts, unsigned n)
       Idx *e;
       Kp *k;
       items[i].job = job;
-      memset (job, 0, offsetof (WorkJob, buf));
+      job->ok = false;
+      job->pre = false;
+      job->data_sent = false;
+      job->src = NULL;
       job->dev = d;
       job->type = WORK_IN;
       job->ep = *items[i].src;
@@ -1975,33 +1938,34 @@ static void
 commit_in_deliver (Dev *d, Peer *p, WorkJob *j, uint64_t now)
 {
   const uint8_t *sip;
+  const uint8_t *plain = j->buf;
   size_t iplen;
   int af;
   if (!j->len)
     return;
-  if (j->buf[0])
+  if (plain[0])
     ka_received (d, p, now);
-  if (j->len >= 20 && (j->buf[0] >> 4) == 4)
+  if (j->len >= 20 && (plain[0] >> 4) == 4)
     {
-      size_t ihl = (size_t)(j->buf[0] & 15U) * 4U;
+      size_t ihl = (size_t)(plain[0] & 15U) * 4U;
       af = AF_INET;
-      iplen = ((size_t)j->buf[2] << 8) | j->buf[3];
-      sip = j->buf + 12;
+      iplen = ((size_t)plain[2] << 8) | plain[3];
+      sip = plain + 12;
       if (ihl < 20 || ihl > iplen)
         return;
     }
-  else if (j->len >= 40 && (j->buf[0] >> 4) == 6)
+  else if (j->len >= 40 && (plain[0] >> 4) == 6)
     {
       af = AF_INET6;
-      iplen = 40U + (((size_t)j->buf[4] << 8) | j->buf[5]);
-      sip = j->buf + 8;
+      iplen = 40U + (((size_t)plain[4] << 8) | plain[5]);
+      sip = plain + 8;
     }
   else
     return;
   if (iplen <= j->len && aip_fnd (d, af, sip) == p)
     {
       pka_arm (p, now);
-      gro_write (d, j->buf, iplen);
+      gro_write (d, plain, iplen);
     }
 }
 

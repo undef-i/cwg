@@ -12,6 +12,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <poll.h>
+#include <sched.h>
 #include <unistd.h>
 
 enum
@@ -54,7 +55,8 @@ struct Shard
   unsigned *freeq[2];
   unsigned *readyq;
   unsigned free_n[2];
-  unsigned ready_head, ready_n;
+  unsigned ready_head;
+  _Atomic unsigned ready_n;
   _Atomic unsigned ready_sig;
   uint64_t last_pop;
   unsigned done_head, done_tail, done_n;
@@ -75,9 +77,10 @@ static struct
   unsigned hnd_seen;
   atomic_bool stopping;
   atomic_uint active_n;
-  unsigned trim_pending;
+  atomic_uint trim_pending;
   bool started;
   bool inline_always;
+  bool single_cpu;
   pthread_t commit_thread;
   bool commit_ok;
   void (*run) (WorkJob *);
@@ -197,7 +200,7 @@ worker (void *arg)
         {
           idx[n++] = s->readyq[s->ready_head];
           s->ready_head = (s->ready_head + 1U) % s->n;
-          s->ready_n--;
+          atomic_fetch_sub_explicit (&s->ready_n, 1, memory_order_relaxed);
         }
       if (n)
         {
@@ -264,6 +267,11 @@ work_start (void (*run) (WorkJob *), void (*commit) (WorkJob *, unsigned))
     goto fail;
   nw = workers_get ();
   g.inline_always = nw == 1;
+  {
+    cpu_set_t set;
+    g.single_cpu = sched_getaffinity (0, sizeof (set), &set) == 0
+                   && CPU_COUNT (&set) == 1;
+  }
   if (nw > SLOT_N / 2)
     nw = SLOT_N / 2;
   g.shard = calloc (nw, sizeof (*g.shard));
@@ -445,7 +453,7 @@ work_submit (WorkJob *j)
   atomic_store_explicit (&j->state, SLOT_READY, memory_order_release);
   tail = (s->ready_head + s->ready_n) % s->n;
   s->readyq[tail] = idx;
-  s->ready_n++;
+  atomic_fetch_add_explicit (&s->ready_n, 1, memory_order_relaxed);
   s->active++;
   atomic_fetch_add_explicit (&g.active_n, 1, memory_order_relaxed);
   atomic_fetch_add_explicit (&s->ready_sig, 1, memory_order_relaxed);
@@ -479,7 +487,7 @@ work_submit_run (WorkJob **jobs, unsigned n)
                              memory_order_release);
       tail = (s->ready_head + s->ready_n) % s->n;
       s->readyq[tail] = idx;
-      s->ready_n++;
+      atomic_fetch_add_explicit (&s->ready_n, 1, memory_order_relaxed);
     }
   s->active += n;
   atomic_fetch_add_explicit (&g.active_n, n, memory_order_relaxed);
@@ -598,6 +606,31 @@ hnd_run (void)
 }
 
 
+static bool
+commit_direct (WorkJob **jobs, unsigned n, Shard *s)
+{
+  Peer *owner = jobs[0]->owner;
+  unsigned type = jobs[0]->type;
+  pthread_mutex_lock (&chain_lock);
+  if (owner->work_head[type] != jobs[0]
+      || owner->work_tail[type] != jobs[n - 1])
+    {
+      pthread_mutex_unlock (&chain_lock);
+      return false;
+    }
+  owner->work_head[type] = NULL;
+  owner->work_tail[type] = NULL;
+  pthread_mutex_unlock (&chain_lock);
+  pthread_mutex_lock (&s->lock);
+  s->active += n;
+  atomic_fetch_add_explicit (&g.active_n, n, memory_order_relaxed);
+  pthread_mutex_unlock (&s->lock);
+  g.commit (jobs[0], n);
+  atomic_fetch_add_explicit (&g.trim_pending, n, memory_order_relaxed);
+  commit_batch_release (jobs[0], owner, type);
+  return true;
+}
+
 void
 work_commit_run (WorkJob **jobs, unsigned n)
 {
@@ -615,6 +648,8 @@ work_commit_run (WorkJob **jobs, unsigned n)
     jobs[0]->owner->work_head[jobs[0]->type] = jobs[0];
   jobs[0]->owner->work_tail[jobs[0]->type] = jobs[n - 1];
   pthread_mutex_unlock (&chain_lock);
+  if (commit_direct (jobs, n, s))
+    return;
   pthread_mutex_lock (&s->lock);
   for (unsigned i = 0; i < n; i++)
     {
@@ -637,9 +672,8 @@ work_try_inline (WorkJob **jobs, unsigned n)
   if (!n || jobs[0]->type > WORK_IN)
     return;
   s = shard_get ((unsigned)(jobs[0] - g.slot));
-  pthread_mutex_lock (&s->lock);
-  bool idle = g.inline_always || !s->ready_n;
-  pthread_mutex_unlock (&s->lock);
+  bool idle = g.inline_always
+              || !atomic_load_explicit (&s->ready_n, memory_order_relaxed);
   if (!idle)
     {
       for (unsigned i = 0; i < n; i++)
@@ -667,6 +701,8 @@ work_try_inline (WorkJob **jobs, unsigned n)
   pthread_mutex_unlock (&chain_lock);
   for (unsigned i = 0; i < n; i++)
     g.run (jobs[i]);
+  if (commit_direct (jobs, n, s))
+    return;
   pthread_mutex_lock (&s->lock);
   for (unsigned i = 0; i < n; i++)
     {
@@ -693,7 +729,8 @@ work_hnd (void)
       return 0;
     }
   g.hnd_seen = sig;
-  g.trim_pending += hnd_run ();
+  atomic_fetch_add_explicit (&g.trim_pending, hnd_run (),
+                             memory_order_relaxed);
   pthread_mutex_unlock (&hnd_lock);
   return 0;
 }
@@ -844,10 +881,8 @@ work_trim (void)
 void
 work_maybe_trim (void)
 {
-  pthread_mutex_lock (&hnd_lock);
-  if (g.trim_pending >= SLOT_N
+  if (atomic_load_explicit (&g.trim_pending, memory_order_relaxed) >= SLOT_N
       && !atomic_load_explicit (&g.active_n, memory_order_relaxed)
       && work_trim ())
-    g.trim_pending = 0;
-  pthread_mutex_unlock (&hnd_lock);
+    atomic_store_explicit (&g.trim_pending, 0, memory_order_relaxed);
 }

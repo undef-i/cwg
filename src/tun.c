@@ -415,7 +415,7 @@ tun_gso_split (uint8_t *in, size_t len, uint8_t *out, size_t out_cap,
           pkt[at] = (uint8_t)(value >> 8);
           pkt[at + 1] = (uint8_t)value;
         }
-      return emit (arg, pkt, pkt_len) ? 1 : -1;
+      return emit (arg, pkt, pkt_len, NULL, 0) ? 1 : -1;
     }
   if (pkt_len < 20 || !hdr.gso_size)
     return -1;
@@ -470,7 +470,6 @@ tun_gso_split (uint8_t *in, size_t len, uint8_t *out, size_t out_cap,
       if (total > out_cap || total > UINT16_MAX)
         return -1;
       memcpy (out, pkt, hdr_len);
-      memcpy (out + hdr_len, pkt + data_at, data_len);
       if (v6)
         {
           uint16_t payload = (uint16_t)(total - ip_len);
@@ -516,10 +515,12 @@ tun_gso_split (uint8_t *in, size_t len, uint8_t *out, size_t out_cap,
       uint16_t plen = (uint16_t)(transport_len + data_len);
       uint32_t sum = pseudo_csum (proto, out + (v6 ? 8 : 12),
                                   out + (v6 ? 24 : 16), addr_len, plen);
-      uint16_t transport_csum = (uint16_t)~csum (out + ip_len, plen, sum);
+      sum = csum (out + ip_len, transport_len, sum);
+      uint16_t transport_csum
+          = (uint16_t)~csum (pkt + data_at, data_len, sum);
       out[csum_at] = (uint8_t)(transport_csum >> 8);
       out[csum_at + 1] = (uint8_t)transport_csum;
-      if (!emit (arg, out, total))
+      if (!emit (arg, out, hdr_len, pkt + data_at, data_len))
         return -1;
       data_at += data_len;
     }

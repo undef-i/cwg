@@ -7,7 +7,8 @@
 
 enum { TUN_VNET_HDR_LEN = 10U };
 
-typedef bool (*TunPacketFn) (void *arg, const uint8_t *buf, size_t len);
+typedef bool (*TunPacketFn) (void *arg, const uint8_t *hdr, size_t hdr_len,
+                             const uint8_t *payload, size_t payload_len);
 
 int tun_open (const char *name, bool *vnet, bool *udp_gso);
 int tun_adopt (int fd, const char *name, bool *vnet, bool *udp_gso);

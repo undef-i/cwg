@@ -132,6 +132,7 @@ struct Dev
   {
     uint8_t *buf;
     size_t len;
+    size_t cap;
     uint16_t gso_size;
     uint16_t merged;
     int16_t next;
@@ -145,6 +146,7 @@ struct Dev
   atomic_int io_active;
   atomic_bool io_dead;
   pthread_mutex_t gro_lock;
+  atomic_bool gro_defer;
   uint64_t udp_gen;
   uint64_t udp_seen;
   uint8_t sk[KEY_LEN];

@@ -47,6 +47,9 @@ CFLAGS = -std=gnu11 -O3 -flto -Wall -Wextra -Wpedantic \
 	-D_GNU_SOURCE \
 	-Isrc -Iext/uthash/src -Iext/blake2/ref -I$(SODIUM_INC)
 LDFLAGS = -static -pthread -flto -s -Wl,--gc-sections
+ifeq ($(GSO),0)
+CFLAGS += -DCWG_NO_GSO
+endif
 
 all: $(TARGET)
 
