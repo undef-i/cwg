@@ -683,7 +683,7 @@ udp_recv_batch (int fd, UdpPacket *pkt, unsigned cap)
           msg[i].msg_hdr.msg_flags = 0;
         }
       do
-        n = recvmmsg (fd, msg, want, MSG_DONTWAIT, NULL);
+        n = recvmmsg (fd, msg, want, MSG_DONTWAIT | MSG_WAITFORONE, NULL);
       while (n < 0 && errno == EINTR);
       if (n <= 0)
         return used ? (int)used : n;
