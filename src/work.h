@@ -27,7 +27,6 @@ struct WorkJob
   uint32_t index;
   uint32_t receiver;
   Awg awg;
-  int mtu;
   size_t len;
   size_t wire_len;
   unsigned type;
@@ -40,7 +39,8 @@ struct WorkJob
   uint8_t buf[2048];
 };
 
-int work_start (void (*run) (WorkJob *), void (*commit) (WorkJob *, unsigned));
+int work_start (void (*run) (WorkJob **, unsigned),
+                void (*commit) (WorkJob *, unsigned));
 unsigned work_shards (void);
 int work_hnd (void);
 WorkJob *work_reserve (unsigned type);

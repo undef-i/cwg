@@ -14,7 +14,7 @@ SODIUM_PREFIX = $(abspath $(BUILD)/vendor/prefix)
 SODIUM_LIB = $(SODIUM_PREFIX)/lib/libsodium.a
 SODIUM_INC = $(SODIUM_PREFIX)/include
 
-SRC = $(wildcard src/*.c) src/aead/aead.c
+SRC = $(wildcard src/*.c) src/aead/aead.c src/aead/batch.c
 OBJ = $(patsubst src/%.c,$(BUILD)/src/%.o,$(SRC))
 OBJ += $(BUILD)/src/blake2s-ref.o
 DEP = $(OBJ:.o=.d)

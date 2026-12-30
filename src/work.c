@@ -83,7 +83,7 @@ static struct
   bool single_cpu;
   pthread_t commit_thread;
   bool commit_ok;
-  void (*run) (WorkJob *);
+  void (*run) (WorkJob **, unsigned);
   void (*commit) (WorkJob *, unsigned);
 } g;
 
@@ -209,8 +209,10 @@ worker (void *arg)
         }
       pthread_mutex_unlock (&s->lock);
 
+      WorkJob *jobs[BATCH_N];
       for (unsigned i = 0; i < n; i++)
-        g.run (&g.slot[idx[i]]);
+        jobs[i] = &g.slot[idx[i]];
+      g.run (jobs, n);
 
       pthread_mutex_lock (&s->lock);
       for (unsigned i = 0; i < n; i++)
@@ -253,7 +255,8 @@ work_shards (void)
 }
 
 int
-work_start (void (*run) (WorkJob *), void (*commit) (WorkJob *, unsigned))
+work_start (void (*run) (WorkJob **, unsigned),
+            void (*commit) (WorkJob *, unsigned))
 {
   unsigned nw, made = 0, lo = 0, base, rem;
   memset (g.done_prev, 0, sizeof (g) - (size_t) ((char *) g.done_prev - (char *) &g));
@@ -699,8 +702,7 @@ work_try_inline (WorkJob **jobs, unsigned n)
     jobs[0]->owner->work_head[jobs[0]->type] = jobs[0];
   jobs[0]->owner->work_tail[jobs[0]->type] = jobs[n - 1];
   pthread_mutex_unlock (&chain_lock);
-  for (unsigned i = 0; i < n; i++)
-    g.run (jobs[i]);
+  g.run (jobs, n);
   if (commit_direct (jobs, n, s))
     return;
   pthread_mutex_lock (&s->lock);

@@ -1,5 +1,6 @@
 #include "data.h"
 
+#include "aead/batch.h"
 #include "awg.h"
 #include "cookie.h"
 #include "crypto.h"
@@ -29,8 +30,10 @@ enum
   RETRY_JITTER_MS = 334,
   KEEPALIVE_MS = 10000,
   HANDSHAKE_INIT_MS = 1000U / 50U,
+  BATCH_MIN_LEN = 512,
 };
 
+static void data_work (WorkJob *j);
 static const uint64_t rekey_msg_limit = UINT64_C (1) << 60;
 
 static uint64_t
@@ -719,7 +722,6 @@ out_job (Dev *d, Peer *p, const uint8_t *buf, size_t len, WorkJob *j)
   j->type = WORK_OUT;
   j->awg = d->awg;
   memset (j->awg.i, 0, sizeof (j->awg.i));
-  j->mtu = d->mtu;
   j->ep = p->addr;
   memcpy (j->peer, p->pk, sizeof (j->peer));
   memcpy (j->key, p->kp.tx, sizeof (j->key));
@@ -727,9 +729,10 @@ out_job (Dev *d, Peer *p, const uint8_t *buf, size_t len, WorkJob *j)
   j->index = p->kp.li;
   j->receiver = p->kp.ri;
   j->data_sent = len != 0;
-  j->len = len;
+  j->len = pad;
   if (len)
     memcpy (j->buf + sizeof (MsgData), buf, len);
+  memset (j->buf + sizeof (MsgData) + len, 0, pad - len);
   pthread_mutex_unlock (&d->data_lock);
   return true;
 }
@@ -918,8 +921,6 @@ struct TunBatch
   unsigned defer_cap;
 };
 
-static void seal_job (WorkJob *j, const uint8_t *in);
-
 static void
 tun_batch_flush (TunBatch *b)
 {
@@ -1062,8 +1063,8 @@ tun_batch_emit (void *arg, const uint8_t *buf, size_t hdr_len,
       if (!tun_batch_start (b, p))
         return tun_batch_defer (b, buf, hdr_len, payload, payload_len);
     }
-  if (sizeof (MsgData) + len + awg_content_pad (&d->awg, len, d->mtu)
-          + TAG_LEN + d->awg.s[AWG_DATA]
+  size_t pad = awg_content_pad (&b->awg, len, b->mtu);
+  if (sizeof (MsgData) + len + pad + TAG_LEN + b->awg.s[AWG_DATA]
       > sizeof (b->jobs[0]->buf))
     return tun_batch_defer (b, buf, hdr_len, payload, payload_len);
   j = b->jobs[b->n];
@@ -1075,7 +1076,6 @@ tun_batch_emit (void *arg, const uint8_t *buf, size_t hdr_len,
   j->owner = p;
   j->type = WORK_OUT;
   j->awg = b->awg;
-  j->mtu = b->mtu;
   j->ep = b->ep;
   memcpy (j->peer, b->pk, sizeof (j->peer));
   memcpy (j->key, b->key, sizeof (j->key));
@@ -1083,17 +1083,18 @@ tun_batch_emit (void *arg, const uint8_t *buf, size_t hdr_len,
   j->index = b->index;
   j->receiver = b->receiver;
   j->data_sent = len != 0;
-  j->len = len;
+  j->len = len + pad;
   if (len)
     {
       memcpy (j->buf + sizeof (MsgData), buf, hdr_len);
       if (payload_len)
         memcpy (j->buf + sizeof (MsgData) + hdr_len, payload, payload_len);
     }
-  if (len && !awg_content_pad (&b->awg, len, b->mtu))
+  if (pad)
+    memset (j->buf + sizeof (MsgData) + len, 0, pad);
+  else if (len && (len < BATCH_MIN_LEN || !batch_available ()))
     {
-      seal_job (j, j->buf + sizeof (MsgData));
-      sodium_memzero (j->key, sizeof (j->key));
+      data_work (j);
       j->pre = true;
     }
   b->n++;
@@ -1870,23 +1871,21 @@ data_hs_free (Dev *d)
 }
 
 static void
-seal_job (WorkJob *j, const uint8_t *in)
+seal_header (WorkJob *j)
 {
   MsgData m = {
     .type = 0,
     .recv = htole32 (j->receiver),
     .cnt = htole64 (j->cnt),
   };
-  size_t plain = j->len;
-  size_t pad = plain + awg_content_pad (&j->awg, plain, j->mtu);
-  size_t n;
   awg_type_set (&j->awg, AWG_DATA, &m);
   memcpy (j->buf, &m, sizeof (m));
-  if (in == j->buf + sizeof (m))
-    memset (j->buf + sizeof (m) + plain, 0, pad - plain);
-  j->ok = aead_enc (j->buf + sizeof (m), &n, in, pad, NULL, 0, j->cnt,
-                    j->key);
-  j->len = j->ok ? sizeof (m) + n : 0;
+}
+
+static void
+seal_finish (WorkJob *j, size_t sealed)
+{
+  j->len = j->ok ? sizeof (MsgData) + sealed : 0;
   if (j->ok
       && awg_wrap (&j->awg, AWG_DATA, j->buf, &j->len, sizeof (j->buf)) < 0)
     j->ok = false;
@@ -1911,8 +1910,107 @@ data_work (WorkJob *j)
       j->len = j->ok ? n : 0;
     }
   else
-    seal_job (j, j->src ? j->src : j->buf + sizeof (MsgData));
+    {
+      size_t sealed = 0;
+      uint8_t *body = j->buf + sizeof (MsgData);
+      seal_header (j);
+      j->ok = aead_enc (body, &sealed, j->src ? j->src : body, j->len, NULL,
+                        0, j->cnt, j->key);
+      seal_finish (j, sealed);
+    }
   sodium_memzero (j->key, sizeof (j->key));
+}
+
+#if defined(__x86_64__)
+static bool
+work_batch (WorkJob **jobs, unsigned lanes)
+{
+  WorkJob *first = jobs[0];
+  bool seal = first->type == WORK_OUT;
+  size_t overhead = sizeof (MsgData) + TAG_LEN;
+  if (first->pre || first->len < BATCH_MIN_LEN + (seal ? 0 : overhead)
+      || first->len > sizeof (first->buf) - (seal ? overhead : 0))
+    return false;
+  size_t len = seal ? first->len : first->len - overhead;
+  for (unsigned lane = 1; lane < lanes; ++lane)
+    {
+      WorkJob *job = jobs[lane];
+      if (job->type != first->type || job->pre || job->len != first->len
+          || job->owner != first->owner || job->receiver != first->receiver
+          || (seal && job->index != first->index)
+          || sodium_memcmp (job->key, first->key, sizeof (job->key)))
+        return false;
+    }
+  Batch8 batch = { 0 };
+  for (unsigned lane = 0; lane < lanes; ++lane)
+    {
+      WorkJob *job = jobs[lane];
+      uint64_t counter = htole64 (job->cnt);
+      memcpy (batch.nonce[lane] + 4, &counter, sizeof (counter));
+      if (seal)
+        {
+          seal_header (job);
+          batch.out[lane] = job->buf + sizeof (MsgData);
+          batch.in[lane] = job->src ? job->src : batch.out[lane];
+        }
+      else
+        {
+          batch.in[lane] = (job->src ? job->src : job->buf) + sizeof (MsgData);
+          batch.out[lane] = job->buf;
+        }
+    }
+  uint8_t valid;
+  if (lanes == 8)
+    valid = seal ? batch_seal8 (&batch, len, 0, first->key)
+                 : batch_open8 (&batch, len, 0, first->key);
+  else
+    {
+      Batch4 b4 = { 0 };
+      for (unsigned lane = 0; lane < 4; ++lane)
+        {
+          b4.in[lane] = batch.in[lane];
+          b4.out[lane] = batch.out[lane];
+          memcpy (b4.nonce[lane], batch.nonce[lane], sizeof (b4.nonce[lane]));
+        }
+      valid = seal ? batch_seal4 (&b4, len, 0, first->key)
+                   : batch_open4 (&b4, len, 0, first->key);
+    }
+  for (unsigned lane = 0; lane < lanes; ++lane)
+    {
+      WorkJob *job = jobs[lane];
+      job->ok = (valid >> lane) & 1U;
+      if (seal)
+        seal_finish (job, len + TAG_LEN);
+      else
+        job->len = job->ok ? len : 0;
+      sodium_memzero (job->key, sizeof (job->key));
+    }
+  return true;
+}
+#endif
+
+void
+data_work_batch (WorkJob **jobs, unsigned count)
+{
+  unsigned pos = 0;
+  while (pos < count)
+    {
+#if defined(__x86_64__)
+      if (count - pos >= 8 && batch8_available ()
+          && work_batch (jobs + pos, 8))
+        {
+          pos += 8;
+          continue;
+        }
+      if (count - pos >= 4 && batch_available ()
+          && work_batch (jobs + pos, 4))
+        {
+          pos += 4;
+          continue;
+        }
+#endif
+      data_work (jobs[pos++]);
+    }
 }
 
 static void

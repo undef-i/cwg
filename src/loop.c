@@ -490,7 +490,7 @@ loop_run (Dev *head, int ctl)
         }
       return -1;
     }
-  if (work_start (data_work, data_commit) < 0)
+  if (work_start (data_work_batch, data_commit) < 0)
     {
       close (ep);
       close (ino);
