@@ -17,7 +17,7 @@
 
 enum
 {
-  SLOT_N = 2048,
+  SLOT_N = 512,
   BATCH_N = UDP_BATCH_MAX,
   SLOT_RESERVED,
   SLOT_READY,

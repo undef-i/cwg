@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -709,8 +710,73 @@ tun_write (int fd, bool vnet, uint8_t *buf, size_t len)
   return tun_write_gso (fd, vnet, buf, len, 0);
 }
 
+static ssize_t tun_write_raw (int, bool, uint8_t *, size_t, uint16_t);
+
+#define WQ_N 512
+static struct
+{
+  uint8_t *pkt;
+  size_t len;
+  uint16_t gso;
+  bool vnet;
+} wq[WQ_N];
+static int wq_head, wq_tail;
+
+static void
+wq_drain (int fd)
+{
+  while (wq_head != wq_tail)
+    {
+      ssize_t n = tun_write_raw (fd, wq[wq_head].vnet, wq[wq_head].pkt,
+                                 wq[wq_head].len, wq[wq_head].gso);
+      if (n < 0)
+        {
+          if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return;
+        }
+      free (wq[wq_head].pkt);
+      wq[wq_head].pkt = NULL;
+      wq_head = (wq_head + 1) % WQ_N;
+    }
+}
+
+static void
+wq_push (bool vnet, uint8_t *buf, size_t len, uint16_t gso_size)
+{
+  int next = (wq_tail + 1) % WQ_N;
+  if (next == wq_head)
+    return;
+  wq[wq_tail].pkt = malloc (len);
+  if (!wq[wq_tail].pkt)
+    return;
+  memcpy (wq[wq_tail].pkt, buf, len);
+  wq[wq_tail].len = len;
+  wq[wq_tail].gso = gso_size;
+  wq[wq_tail].vnet = vnet;
+  wq_tail = next;
+}
+
 ssize_t
 tun_write_gso (int fd, bool vnet, uint8_t *buf, size_t len,
+               uint16_t gso_size)
+{
+  wq_drain (fd);
+  if (wq_head != wq_tail)
+    {
+      wq_push (vnet, buf, len, gso_size);
+      return (ssize_t)len;
+    }
+  ssize_t n = tun_write_raw (fd, vnet, buf, len, gso_size);
+  if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+    {
+      wq_push (vnet, buf, len, gso_size);
+      return (ssize_t)len;
+    }
+  return n;
+}
+
+static ssize_t
+tun_write_raw (int fd, bool vnet, uint8_t *buf, size_t len,
                uint16_t gso_size)
 {
   ssize_t n;
